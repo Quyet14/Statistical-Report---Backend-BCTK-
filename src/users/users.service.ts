@@ -55,7 +55,14 @@ export class UsersService implements OnModuleInit {
   }
 
   findVisible(viewer: AuthenticatedUser) {
-    if (viewer.role === 'admin') return this.findAll();
+    if (['admin', 'viewer'].includes(viewer.role)) return this.findAll();
+    if (viewer.role === 'leader') {
+      if (viewer.departmentId == null) return Promise.resolve([]);
+      return this.usersRepository.query(
+        'SELECT u.id,u.name,u.email,u.employeeCode,u.role,u.departmentId,u.isActive,u.createdAt FROM users u WHERE u.departmentId=? AND (u.id=? OR EXISTS(SELECT 1 FROM organization_members om JOIN organization_teams og ON og.id=om.teamId WHERE om.userId=u.id AND og.leaderId=? AND og.departmentId=u.departmentId AND og.active=true)) ORDER BY u.name',
+        [viewer.departmentId, viewer.id, viewer.id],
+      );
+    }
     const where =
       viewer.role === 'manager' && viewer.departmentId != null
         ? { departmentId: viewer.departmentId }
@@ -69,16 +76,28 @@ export class UsersService implements OnModuleInit {
       throw new ForbiddenException('Bạn không có quyền quản lý nhân viên');
     if (viewer.departmentId == null) return Promise.resolve([]);
     return this.usersRepository.find({
-      where: { departmentId: viewer.departmentId, role: 'staff' },
+      where:
+        process.env.ORGANIZATION_ENABLED === 'true'
+          ? [
+              { departmentId: viewer.departmentId, role: 'staff' },
+              { departmentId: viewer.departmentId, role: 'leader' },
+            ]
+          : { departmentId: viewer.departmentId, role: 'staff' },
       order: { name: 'ASC' },
     });
   }
 
   async findVisibleOne(id: number, viewer: AuthenticatedUser) {
+    if (viewer.role === 'leader') {
+      const rows = await this.findVisible(viewer);
+      const visible = rows.find((u) => u.id === id);
+      if (!visible) throw new ForbiddenException('Tài khoản không thuộc nhóm');
+      return visible;
+    }
     const user = await this.findOne(id);
     if (!user) throw new NotFoundException('Không tìm thấy tài khoản');
     if (
-      viewer.role === 'admin' ||
+      ['admin', 'viewer'].includes(viewer.role) ||
       viewer.id === id ||
       (viewer.role === 'manager' &&
         viewer.departmentId != null &&
@@ -121,14 +140,23 @@ export class UsersService implements OnModuleInit {
     const scope = {
       id,
       departmentId: viewer.departmentId,
-      role: 'staff' as const,
+      role: 'staff' as 'staff' | 'leader',
     };
+    if (process.env.ORGANIZATION_ENABLED === 'true') {
+      const target = await this.usersRepository.findOneBy({
+        id,
+        departmentId: viewer.departmentId,
+      });
+      if (target?.role === 'leader') scope.role = 'leader';
+    }
     const user = await this.usersRepository.findOneBy(scope);
     if (!user || user.id === viewer.id)
       throw new ForbiddenException(
         'Chỉ được quản lý nhân viên thuộc khoa/phòng của mình',
       );
-    const updates: Partial<Omit<UserEntity, 'tokenVersion'>> & { tokenVersion?: () => string } = {};
+    const updates: Partial<Omit<UserEntity, 'tokenVersion'>> & {
+      tokenVersion?: () => string;
+    } = {};
     if (dto.name !== undefined) updates.name = dto.name.trim();
     if (dto.email !== undefined) {
       const email = dto.email.trim().toLowerCase();
@@ -138,7 +166,8 @@ export class UsersService implements OnModuleInit {
       updates.email = email;
     }
     if (dto.isActive !== undefined) updates.isActive = dto.isActive;
-    if (dto.isActive === false) updates.tokenVersion = () => 'COALESCE(tokenVersion, 0) + 1';
+    if (dto.isActive === false)
+      updates.tokenVersion = () => 'COALESCE(tokenVersion, 0) + 1';
     // Keep the scope in the write itself if an admin moves/promotes the target concurrently.
     const result = await this.usersRepository.update(scope, updates);
     if (!result.affected)
@@ -159,13 +188,25 @@ export class UsersService implements OnModuleInit {
   }
 
   async create(dto: CreateUserDto) {
+    if (
+      ['leader', 'viewer'].includes(dto.role ?? '') &&
+      process.env.ORGANIZATION_ENABLED !== 'true'
+    )
+      throw new BadRequestException('Cần cập nhật cơ cấu tổ chức');
     if (await this.findByEmail(dto.email)) {
       throw new ConflictException('Email đã tồn tại');
     }
+    const employeeCode = dto.employeeCode?.trim().toUpperCase();
+    if (
+      employeeCode &&
+      (await this.usersRepository.findOneBy({ employeeCode }))
+    )
+      throw new ConflictException('Mã nhân viên đã tồn tại');
 
     const newUser = this.usersRepository.create({
       name: dto.name,
       email: dto.email.toLowerCase(),
+      employeeCode: employeeCode || null,
       password: await bcrypt.hash(dto.password, 12),
       role: dto.role ?? 'staff',
       branchId: dto.branchId,
@@ -178,12 +219,28 @@ export class UsersService implements OnModuleInit {
   }
 
   async update(id: number, dto: UpdateUserDto) {
+    if (
+      ['leader', 'viewer'].includes(dto.role ?? '') &&
+      process.env.ORGANIZATION_ENABLED !== 'true'
+    )
+      throw new BadRequestException('Cần cập nhật cơ cấu tổ chức');
     const user = await this.findOne(id);
     if (!user) return null;
 
     if (dto.email && dto.email.toLowerCase() !== user.email.toLowerCase()) {
       const existingUser = await this.findByEmail(dto.email);
       if (existingUser) throw new ConflictException('Email đã tồn tại');
+    }
+    if (dto.employeeCode !== undefined) {
+      const employeeCode = dto.employeeCode?.trim().toUpperCase() ?? '';
+      if (employeeCode) {
+        const existingUser = await this.usersRepository.findOneBy({
+          employeeCode,
+        });
+        if (existingUser && existingUser.id !== id)
+          throw new ConflictException('Mã nhân viên đã tồn tại');
+      }
+      dto.employeeCode = employeeCode || null;
     }
 
     Object.assign(
@@ -194,7 +251,8 @@ export class UsersService implements OnModuleInit {
       dto.email ? { email: dto.email.toLowerCase() } : {},
       dto.password ? { password: await bcrypt.hash(dto.password, 12) } : {},
     );
-    if (dto.password || dto.isActive === false) user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    if (dto.password || dto.isActive === false)
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     const saved = await this.usersRepository.save(user);
     const { password: _password, ...safeUser } = saved;
     return safeUser;
@@ -205,9 +263,26 @@ export class UsersService implements OnModuleInit {
     if (!user) return null;
     user.password = await bcrypt.hash(newPassword, 12);
     user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    user.mustChangePassword = false;
     const saved = await this.usersRepository.save(user);
     const { password: _password, ...safeUser } = saved;
     return safeUser;
+  }
+
+  async updateInitialPassword(
+    id: number,
+    tokenVersion: number,
+    newPassword: string,
+  ) {
+    const result = await this.usersRepository.update(
+      { id, tokenVersion, mustChangePassword: true },
+      {
+        password: await bcrypt.hash(newPassword, 12),
+        mustChangePassword: false,
+        tokenVersion: () => 'COALESCE(tokenVersion, 0) + 1',
+      },
+    );
+    return result.affected === 1;
   }
 
   async remove(id: number) {

@@ -13,3 +13,10 @@ coverage/
 deploy/backups/
 
 /dist-device-release/
+
+/dist-work-release/
+
+/dist-organization-release/
+
+/dist-work-release-*/
+/dist-work-staging/

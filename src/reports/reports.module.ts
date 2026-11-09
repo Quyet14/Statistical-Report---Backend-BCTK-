@@ -1,3 +1,6 @@
+import { BackupController } from './backup.controller';
+import { ReportBuilderService } from './report-builder.service';
+import { ReportBuilderController, ReportDeliveryWorker } from './report-builder.controller';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ReportsController } from './reports.controller';
@@ -8,8 +11,8 @@ import { TaskEntity } from '../tasks/entities/task.entity';
 
 @Module({
   imports: [TypeOrmModule.forFeature([ReportEntity, TaskEntity])],
-  controllers: [ReportsController],
-  providers: [ReportsService, ReportsCron],
+  controllers: [ReportsController, ReportBuilderController, BackupController],
+  providers: [ReportsService, ReportsCron, ReportBuilderService, ReportDeliveryWorker],
   exports: [ReportsService],
 })
 export class ReportsModule {}

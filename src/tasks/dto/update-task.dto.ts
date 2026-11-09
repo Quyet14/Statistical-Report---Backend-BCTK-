@@ -4,9 +4,13 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsInt,
+  Min,
+  MaxLength,
 } from 'class-validator';
 
 export class UpdateTaskDto {
+  @IsOptional() @IsInt() @Min(1) reviewerId?: number;
   @IsOptional()
   @IsString()
   title?: string;

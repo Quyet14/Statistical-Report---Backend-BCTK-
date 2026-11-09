@@ -19,7 +19,7 @@ import { DepartmentsService } from './departments.service';
 
 @Controller('departments')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles('admin', 'manager')
+@Roles('admin', 'manager', 'leader', 'viewer')
 export class DepartmentsController {
   constructor(private readonly departmentsService: DepartmentsService) {}
 

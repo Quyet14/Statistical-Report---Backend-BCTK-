@@ -6,7 +6,7 @@ import { ReportsService } from './reports.service';
 
 @Controller('reports')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles('admin')
+@Roles('admin', 'viewer')
 export class ReportsController {
   constructor(private readonly reportsService: ReportsService) {}
 
@@ -26,6 +26,7 @@ export class ReportsController {
   }
 
   @Post('generate')
+  @Roles('admin')
   generate() {
     return this.reportsService.generate();
   }

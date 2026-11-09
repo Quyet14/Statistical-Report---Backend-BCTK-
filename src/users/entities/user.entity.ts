@@ -19,15 +19,18 @@ export class UserEntity {
   @Column({ type: 'varchar', length: 255, unique: true })
   email: string;
 
+  @Column({ type: 'varchar', length: 64, nullable: true, unique: true })
+  employeeCode?: string | null;
+
   @Column({ type: 'varchar', length: 255, nullable: true, select: false })
   password?: string;
 
   @Column({
     type: 'enum',
-    enum: ['admin', 'manager', 'staff'],
+    enum: ['admin', 'manager', 'staff', 'leader', 'viewer'],
     default: 'staff',
   })
-  role: 'admin' | 'manager' | 'staff';
+  role: 'admin' | 'manager' | 'staff' | 'leader' | 'viewer';
 
   @Column({ type: 'int', nullable: true })
   branchId?: number;
@@ -40,6 +43,9 @@ export class UserEntity {
 
   @Column({ type: 'int', default: 0 })
   tokenVersion: number;
+
+  @Column({ type: 'boolean', default: false })
+  mustChangePassword: boolean;
 
   @CreateDateColumn({ type: 'datetime', nullable: true })
   createdAt?: Date;

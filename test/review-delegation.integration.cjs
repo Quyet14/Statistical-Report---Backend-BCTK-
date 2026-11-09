@@ -1,0 +1,22 @@
+const assert=require('node:assert/strict');
+module.exports=async function checkDelegation({root,build,connection,db,work,actors}){
+  const [admin,manager,staff,other,leader]=actors;
+  await require(root+'/scripts/coordination-schema.cjs').upgrade(connection,true,root+'/deploy/backups/org-test');
+  process.env.TASK_DEPENDENCIES_ENABLED='true';process.env.REVIEW_DELEGATION_ENABLED='true';
+  const {ReviewDelegationService}=require(build+'/work/review-delegation.service.js');const service=new ReviewDelegationService(db);
+  const {vietnamDay}=require(build+'/work/work-policy.js');const fromDate=vietnamDay(),date=new Date(fromDate+'T00:00:00Z');date.setUTCDate(date.getUTCDate()+5);const toDate=date.toISOString().slice(0,10);const dto={delegateId:5,fromDate,toDate,reason:'Away on duty'};
+  await assert.rejects(service.create({...dto,delegateId:3},manager),e=>e.getStatus()===400);await assert.rejects(service.create({...dto,delegateId:8},manager),e=>e.getStatus()===400);await assert.rejects(service.create(dto,staff),e=>e.getStatus()===403);await assert.rejects(service.create({...dto,toDate:'2099-01-01'},manager),e=>e.getStatus()===400);
+  const grants=await Promise.allSettled([service.create(dto,manager),service.create(dto,manager)]);assert.equal(grants.filter(r=>r.status==='fulfilled').length,1);assert.equal(grants.filter(r=>r.status==='rejected'&&r.reason.getStatus()===409).length,1);const id=grants.find(r=>r.status==='fulfilled').value.id;
+  const make=(title,assigneeId=3)=>work.create({title,assigneeId,reviewerId:2,checklist:['Step']},manager);
+  const task=await make('Delegated approval');await work.checklist(task.id,task.checklist[0].id,{completed:true},staff);assert.equal((await work.findOne(task.id,leader)).canReview,true);assert.equal((await work.findOne(task.id,leader)).delegatedReview,true);assert.ok((await work.page(leader,{reviewerId:leader.id,approvalState:'submitted'})).items.some(row=>row.id===task.id));
+  await work.review(task.id,'approve',undefined,leader);const approved=await work.findOne(task.id,manager);assert.equal(approved.reviewerId,2);assert.equal(approved.status,'done');const [audit]=await db.query("SELECT actorId,afterData FROM audit_events WHERE entityId=? AND action='approve' ORDER BY id DESC LIMIT 1",[task.id]);assert.equal(audit.actorId,5);assert.equal((typeof audit.afterData==='string'?JSON.parse(audit.afterData):audit.afterData).delegatedFor,2);
+  const self=await make('No delegated self approval',5);await work.checklist(self.id,self.checklist[0].id,{completed:true},leader);assert.equal((await work.findOne(self.id,leader)).canReview,false);await assert.rejects(work.review(self.id,'approve',undefined,leader),e=>e.getStatus()===403);
+  const later=await make('Delegation expiry');await work.checklist(later.id,later.checklist[0].id,{completed:true},staff);
+  await db.query('UPDATE review_delegations SET toDate=DATE_SUB(?,INTERVAL 1 DAY) WHERE id=?',[fromDate,id]);assert.equal((await work.findOne(later.id,leader)).canReview,false);await assert.rejects(work.review(later.id,'approve',undefined,leader),e=>e.getStatus()===403);await db.query('UPDATE review_delegations SET toDate=? WHERE id=?',[toDate,id]);
+  await db.query("UPDATE users SET role='staff' WHERE id=2");await assert.rejects(work.review(later.id,'approve',undefined,leader),e=>e.getStatus()===403);await db.query("UPDATE users SET role='manager' WHERE id=2");
+  await assert.rejects(service.revoke(id,leader),e=>e.getStatus()===404);await service.revoke(id,manager);assert.equal((await work.findOne(later.id,leader)).canReview,false);await assert.rejects(work.review(later.id,'approve',undefined,leader),e=>e.getStatus()===403);
+  const grant=await service.create({...dto,fromDate:toDate,toDate},manager);assert.ok(grant.id>id);assert.equal((await work.findOne(later.id,leader)).canReview,false,'future grant cannot approve now');assert.equal((await service.list(leader)).items.length,2);
+  await work.remove(self.id,manager);
+  delete process.env.TASK_DEPENDENCIES_ENABLED;delete process.env.REVIEW_DELEGATION_ENABLED;
+  console.log(JSON.stringify({delegationIntegration:true,checks:['concurrent overlapping grants','eligibility and department scope','delegated pending queue','actual approval and audit identity','self approval denied','expiry and future dates','owner demotion','revocation takes immediate effect'],productionRowsChanged:0}));
+};

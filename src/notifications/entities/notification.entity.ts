@@ -7,7 +7,7 @@ import {
 } from 'typeorm';
 
 @Entity('notifications')
-@Index(['taskId', 'userId', 'notificationDate'], { unique: true })
+@Index(['taskId', 'userId', 'notificationDate', 'eventKey'], { unique: true })
 export class NotificationEntity {
   @PrimaryGeneratedColumn()
   id: number;
@@ -24,8 +24,12 @@ export class NotificationEntity {
   @Column({ type: 'text' })
   message: string;
 
-  @Column({ type: 'enum', enum: ['upcoming', 'overdue'] })
-  type: 'upcoming' | 'overdue';
+  @Column({ type: 'varchar', length: 30 })
+  type: 'upcoming' | 'overdue' | 'mention' | 'handoff' | 'approval';
+
+  @Column({ type: 'varchar', length: 100, default: 'reminder' })
+  eventKey: string;
+  @Column({ type: 'varchar', length: 255, nullable: true }) href?: string;
 
   @Column({ type: 'date' })
   notificationDate: string;

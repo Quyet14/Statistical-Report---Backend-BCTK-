@@ -9,6 +9,7 @@ import * as jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
+import { EmployeeImportService } from './employee-import.service';
 import { UserEntity } from './entities/user.entity';
 import { DepartmentsController } from '../departments/departments.controller';
 import { DepartmentsService } from '../departments/departments.service';
@@ -109,8 +110,15 @@ describe('Department employee management permissions (HTTP)', () => {
         beforeUpdate?.();
         const row = people.find((person) => matches(person, where));
         if (!row) return { affected: 0 };
-        const version = typeof data.tokenVersion === 'function' ? (row.tokenVersion ?? 0) + 1 : data.tokenVersion;
-        Object.assign(row, data, version !== undefined ? { tokenVersion: version } : {});
+        const version =
+          typeof data.tokenVersion === 'function'
+            ? (row.tokenVersion ?? 0) + 1
+            : data.tokenVersion;
+        Object.assign(
+          row,
+          data,
+          version !== undefined ? { tokenVersion: version } : {},
+        );
         return { affected: 1 };
       }),
       create: jest.fn((data) => data),
@@ -146,6 +154,7 @@ describe('Department employee management permissions (HTTP)', () => {
       controllers: [UsersController, DepartmentsController, AuthController],
       providers: [
         UsersService,
+        { provide: EmployeeImportService, useValue: {} },
         { provide: getRepositoryToken(UserEntity), useValue: repository },
         { provide: DataSource, useValue: { getRepository: () => repository } },
         {
@@ -209,18 +218,42 @@ describe('Department employee management permissions (HTTP)', () => {
   });
   it('revokes tokens and device versions permanently when admin disables then re-enables an account', async () => {
     const service = app.get(UsersService);
-    await service.update(3, plainToInstance(UpdateUserDto, { isActive: false }));
+    await service.update(
+      3,
+      plainToInstance(UpdateUserDto, { isActive: false }),
+    );
     await service.update(3, plainToInstance(UpdateUserDto, { isActive: true }));
     expect((await service.findOne(3))?.tokenVersion).toBe(1);
-    await request(app.getHttpServer()).get('/api/users/3').set('Authorization', bearer(3)).expect(401);
+    await request(app.getHttpServer())
+      .get('/api/users/3')
+      .set('Authorization', bearer(3))
+      .expect(401);
   });
   it('department-head disabling also increments the revocation version atomically', async () => {
     const service = app.get(UsersService);
-    const viewer = { id: 2, sub: 2, name: 'Head', email: 'head@example.test', role: 'manager' as const, departmentId: 10 };
-    await service.updateInDepartment(3, plainToInstance(UpdateUserDto, { isActive: false }), viewer);
-    await service.updateInDepartment(3, plainToInstance(UpdateUserDto, { isActive: true }), viewer);
+    const viewer = {
+      id: 2,
+      sub: 2,
+      name: 'Head',
+      email: 'head@example.test',
+      role: 'manager' as const,
+      departmentId: 10,
+    };
+    await service.updateInDepartment(
+      3,
+      plainToInstance(UpdateUserDto, { isActive: false }),
+      viewer,
+    );
+    await service.updateInDepartment(
+      3,
+      plainToInstance(UpdateUserDto, { isActive: true }),
+      viewer,
+    );
     expect((await service.findOne(3))?.tokenVersion).toBe(1);
-    await request(app.getHttpServer()).get('/api/users/3').set('Authorization', bearer(3)).expect(401);
+    await request(app.getHttpServer())
+      .get('/api/users/3')
+      .set('Authorization', bearer(3))
+      .expect(401);
   });
   it('preserves omitted account properties when admin edits a DTO instance', async () => {
     const updated = await app

@@ -6,6 +6,7 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { LoginDto } from './dto/login.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
+import { InitialPasswordChangeDto } from './dto/initial-password-change.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import type { AuthenticatedUser } from '../common/guards/jwt-auth.guard';
 
@@ -21,22 +22,42 @@ export class AuthController {
   }
 
   @Post('refresh')
-  refresh(@Body() dto: RefreshSessionDto) { return this.authService.refresh(dto.refreshToken); }
+  refresh(@Body() dto: RefreshSessionDto) {
+    return this.authService.refresh(dto.refreshToken);
+  }
 
   @Post('logout')
-  logout(@Body() dto: DeviceLogoutDto) { return this.authService.logout(dto.refreshToken, dto.deviceToken, dto.userAgent); }
+  logout(@Body() dto: DeviceLogoutDto) {
+    return this.authService.logout(
+      dto.refreshToken,
+      dto.deviceToken,
+      dto.userAgent,
+    );
+  }
 
   @Post('end-session')
-  endSession(@Body() dto: RefreshSessionDto) { return this.authService.logout(dto.refreshToken); }
+  endSession(@Body() dto: RefreshSessionDto) {
+    return this.authService.logout(dto.refreshToken);
+  }
 
   @Post('device-status')
-  deviceStatus(@Body() dto: DeviceDto) { return this.authService.deviceStatus(dto.deviceToken, dto.userAgent); }
+  deviceStatus(@Body() dto: DeviceDto) {
+    return this.authService.deviceStatus(dto.deviceToken, dto.userAgent);
+  }
 
   @Post('resume-device')
-  resumeDevice(@Body() dto: DeviceDto) { return this.authService.resumeDevice(dto.deviceToken, dto.userAgent); }
+  resumeDevice(@Body() dto: DeviceDto) {
+    return this.authService.resumeDevice(dto.deviceToken, dto.userAgent);
+  }
 
   @Post('forget-device')
-  forgetDevice(@Body() dto: DeviceLogoutDto) { return this.authService.forgetDevice(dto.deviceToken, dto.userAgent, dto.refreshToken); }
+  forgetDevice(@Body() dto: DeviceLogoutDto) {
+    return this.authService.forgetDevice(
+      dto.deviceToken,
+      dto.userAgent,
+      dto.refreshToken,
+    );
+  }
 
   @Post('login')
   login(@Body() loginDto: LoginDto) {
@@ -56,5 +77,10 @@ export class AuthController {
   @Post('reset-password')
   resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetPassword(dto);
+  }
+
+  @Post('initial-password-change')
+  initialPasswordChange(@Body() dto: InitialPasswordChangeDto) {
+    return this.authService.completeInitialPasswordChange(dto);
   }
 }

@@ -19,6 +19,13 @@ export class TaskChecklistItemEntity {
   @Column({ type: 'boolean', default: false })
   completed: boolean;
 
+  @Column({
+    type: 'enum',
+    enum: ['pending', 'pass', 'fail', 'na'],
+    default: 'pending',
+  })
+  outcome: 'pending' | 'pass' | 'fail' | 'na';
+
   @Column({ type: 'datetime', nullable: true })
   completedAt?: Date;
 

@@ -1,0 +1,1188 @@
+import {
+  collaborationEnabled,
+  isContributor,
+  applyFieldValue,
+  assertIndependentReviewer,
+  prepareSubmission,
+  advanceApproval,
+  assertTypedFieldsComplete,
+} from './work-collaboration-policy';
+import {
+  canReviewForOwner,
+  delegatedReviewSql,
+  reviewDelegationEnabled,
+} from './review-delegation-policy';
+import {
+  assertNotReturned,
+  closeTimers,
+  coordinationEnabled,
+} from './work-coordination-policy';
+import {
+  lockDependencyGraph,
+  assertDependenciesComplete,
+  assertDependentsNotStarted,
+} from './task-dependencies';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { assertOperationalText } from '../common/patient-data-policy';
+import {
+  nextOccurrence,
+  reviewAction,
+  validDay,
+  vietnamDay,
+  vietnamTimestamp,
+  workScope,
+  WorkActor,
+} from './work-policy';
+type Db = DataSource | EntityManager;
+const decode = (value: any) =>
+  typeof value === 'string' ? JSON.parse(value) : value;
+const scalarDay = (value: any) =>
+  value instanceof Date ? vietnamDay(value) : value?.slice(0, 10);
+@Injectable()
+export class WorkService implements OnModuleInit, OnModuleDestroy {
+  private timer?: NodeJS.Timeout;
+  constructor(private readonly db: DataSource) {}
+  enabled() {
+    return process.env.WORK_FOUNDATION_ENABLED === 'true';
+  }
+  private requireFeature() {
+    if (!this.enabled())
+      throw new ServiceUnavailableException(
+        'Cần cập nhật schema và bật WORK_FOUNDATION_ENABLED trước khi sử dụng',
+      );
+  }
+  onModuleInit() {
+    if (this.enabled()) {
+      void this.generateDue().catch(() =>
+        Logger.warn(
+          'Recurring work generation unavailable; will retry',
+          'Work',
+        ),
+      );
+      this.timer = setInterval(() => {
+        void this.generateDue().catch(() =>
+          Logger.warn(
+            'Recurring work generation unavailable; will retry',
+            'Work',
+          ),
+        );
+      }, 60000);
+      this.timer.unref();
+    }
+  }
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+  }
+  private tx<T>(
+    callback: (manager: EntityManager) => Promise<T>,
+    existing?: EntityManager,
+  ) {
+    if (existing) return callback(existing);
+    return this.db.transaction(async (manager) => {
+      await manager.query("SET time_zone = '+07:00'");
+      return callback(manager);
+    });
+  }
+  private join() {
+    return this.enabled() ? 'LEFT JOIN task_operations m ON m.taskId=t.id' : '';
+  }
+  private fields() {
+    return this.enabled()
+      ? ',m.reviewerId,m.approvalState,m.rejectionReason,m.submittedAt,m.reviewedAt,m.completedAt,m.deletedAt'
+      : '';
+  }
+  async task(
+    id: number,
+    actor: WorkActor,
+    db: Db = this.db,
+    lock = false,
+    deleted = false,
+  ) {
+    if (lock && actor.role === 'viewer')
+      throw new ForbiddenException(
+        'Tài khoản chỉ xem không được thay đổi công việc',
+      );
+    if (lock) await lockDependencyGraph(db);
+    const scope = workScope(actor);
+    const rows = await db.query(
+      'SELECT t.*,u.name assignee,u.departmentId,d.name department ' +
+        this.fields() +
+        ' FROM tasks t LEFT JOIN users u ON u.id=t.assigneeId LEFT JOIN departments d ON d.id=u.departmentId ' +
+        this.join() +
+        ' WHERE t.id=? AND ' +
+        scope.sql +
+        (this.enabled()
+          ? deleted
+            ? ' AND m.deletedAt IS NOT NULL'
+            : ' AND m.deletedAt IS NULL'
+          : '') +
+        (lock ? ' FOR UPDATE' : ''),
+      [id, ...scope.values],
+    );
+    if (!rows.length)
+      throw new NotFoundException(
+        'Không tìm thấy công việc trong phạm vi của bạn',
+      );
+    return rows[0];
+  }
+  private async decorate(rows: any[], db: Db = this.db, actor?: WorkActor) {
+    if (!rows.length) return [];
+    const ids = rows.map((t) => t.id);
+    const items = await db.query(
+      'SELECT * FROM task_checklist_items WHERE taskId IN (' +
+        ids.map(() => '?').join(',') +
+        ') ORDER BY sortOrder,id',
+      ids,
+    );
+    const steps = collaborationEnabled()
+      ? await db.query(
+          'SELECT s.*,u.name reviewerName FROM task_approval_steps s LEFT JOIN users u ON u.id=s.reviewerId WHERE s.taskId IN (' +
+            ids.map(() => '?').join(',') +
+            ') ORDER BY s.taskId,s.position',
+          ids,
+        )
+      : [];
+    const contributed = new Set<number>();
+    if (actor && collaborationEnabled()) {
+      const rows = await db.query(
+        'SELECT p.taskId FROM task_participants p JOIN tasks t ON t.id=p.taskId JOIN users owner ON owner.id=t.assigneeId JOIN users member ON member.id=p.userId WHERE p.userId=? AND p.taskId IN (' +
+          ids.map(() => '?').join(',') +
+          ') AND member.isActive=true AND member.departmentId=owner.departmentId',
+        [actor.id, ...ids],
+      );
+      rows.forEach((row: any) => contributed.add(Number(row.taskId)));
+    }
+    const delegated = new Set<number>();
+    if (actor && reviewDelegationEnabled()) {
+      const rule = delegatedReviewSql(actor);
+      const matches = await db.query(
+        'SELECT t.id FROM tasks t JOIN users u ON u.id=t.assigneeId JOIN task_operations m ON m.taskId=t.id WHERE t.id IN (' +
+          ids.map(() => '?').join(',') +
+          ') AND (' +
+          rule.sql +
+          ')',
+        [...ids, ...rule.values],
+      );
+      matches.forEach((row: any) => delegated.add(Number(row.id)));
+    }
+    return rows.map((t) => ({
+      canReview:
+        !!actor &&
+        actor.id !== t.assigneeId &&
+        ['admin', 'manager', 'leader'].includes(actor.role) &&
+        (t.reviewerId === actor.id || delegated.has(Number(t.id))),
+      delegatedReview: delegated.has(Number(t.id)),
+      isParticipant: contributed.has(Number(t.id)),
+      approvalSteps: steps.filter((step: any) => step.taskId === t.id),
+      ...t,
+      dueDate: scalarDay(t.dueDate),
+      time: scalarDay(t.dueDate),
+      departmentName: t.department,
+      assignee: t.assignee ?? 'Chưa phân công',
+      progress: Number(t.progress),
+      locked: t.approvalState === 'submitted' || t.approvalState === 'approved',
+      checklist: items
+        .filter((i) => i.taskId === t.id)
+        .map((i) => ({ ...i, completed: !!i.completed })),
+    }));
+  }
+  async findOne(id: number, actor: WorkActor, source: Db = this.db) {
+    return (
+      await this.decorate([await this.task(id, actor, source)], source, actor)
+    )[0];
+  }
+  async list(actor: WorkActor, assigneeId?: number) {
+    const first = await this.page(actor, { assigneeId, limit: 1000 });
+    const items = first.items;
+    for (let page = 2; items.length < first.total; page++) {
+      const next = await this.page(actor, { assigneeId, limit: 1000, page });
+      if (!next.items.length) break;
+      items.push(...next.items);
+    }
+    return items;
+  }
+  async page(actor: WorkActor, query: any = {}) {
+    const scope = workScope(actor);
+    let where = scope.sql;
+    const values: any[] = [...scope.values];
+    const page = Math.max(
+        1,
+        Math.min(100000, Math.floor(Number(query.page) || 1)),
+      ),
+      limit = Math.min(
+        1000,
+        Math.max(1, Math.floor(Number(query.limit) || 25)),
+      );
+    if (!Number.isFinite(page) || !Number.isFinite(limit))
+      throw new BadRequestException('Phân trang không hợp lệ');
+    if (this.enabled())
+      where +=
+        query.trash === 'true'
+          ? ' AND m.deletedAt IS NOT NULL'
+          : ' AND m.deletedAt IS NULL';
+    if (query.assigneeId) {
+      where += ' AND t.assigneeId=?';
+      values.push(Number(query.assigneeId));
+    }
+    if (query.search) {
+      where += ' AND (t.title LIKE ? OR u.name LIKE ?)';
+      values.push(
+        '%' + String(query.search).slice(0, 150) + '%',
+        '%' + String(query.search).slice(0, 150) + '%',
+      );
+    }
+    if (['todo', 'doing', 'done'].includes(query.status)) {
+      where += ' AND t.status=?';
+      values.push(query.status);
+    }
+    if (query.approvalState && this.enabled()) {
+      where += ' AND m.approvalState=?';
+      values.push(query.approvalState);
+    }
+    if (query.reviewerId && this.enabled()) {
+      const rule =
+        Number(query.reviewerId) === actor.id
+          ? delegatedReviewSql(actor)
+          : { sql: '1=0', values: [] as number[] };
+      where += ' AND (m.reviewerId=? OR (' + rule.sql + '))';
+      values.push(Number(query.reviewerId), ...rule.values);
+    }
+    if (query.dueFrom) {
+      where += ' AND t.dueDate>=?';
+      values.push(validDay(query.dueFrom));
+    }
+    if (query.dueTo) {
+      where += ' AND t.dueDate<=?';
+      values.push(validDay(query.dueTo));
+    }
+    const from =
+      ' FROM tasks t LEFT JOIN users u ON u.id=t.assigneeId LEFT JOIN departments d ON d.id=u.departmentId ' +
+      this.join() +
+      ' WHERE ' +
+      where;
+    const totals = await this.db.query('SELECT COUNT(*) total' + from, values);
+    const rows = await this.db.query(
+      'SELECT t.*,u.name assignee,u.departmentId,d.name department ' +
+        this.fields() +
+        from +
+        ' ORDER BY t.createdAt DESC,t.id DESC LIMIT ? OFFSET ?',
+      [...values, limit, (page - 1) * limit],
+    );
+    return {
+      items: await this.decorate(rows, this.db, actor),
+      total: Number(totals[0].total),
+      page,
+      limit,
+    };
+  }
+  async validateAssignment(
+    assigneeId: number,
+    reviewerId: number | undefined,
+    actor: WorkActor,
+    db: Db = this.db,
+  ) {
+    return this.people(assigneeId, reviewerId, actor, db);
+  }
+  private async people(
+    assigneeId: number,
+    reviewerId: number | undefined,
+    actor: WorkActor,
+    db: Db,
+  ) {
+    const users = await db.query(
+      'SELECT id,name,role,departmentId,isActive FROM users WHERE id=?',
+      [assigneeId],
+    );
+    const user = users[0];
+    if (!user || !user.isActive || user.role === 'viewer')
+      throw new BadRequestException('Người thực hiện không hợp lệ');
+    if (
+      actor.role !== 'admin' &&
+      (!['manager', 'leader'].includes(actor.role) ||
+        actor.departmentId == null ||
+        user.departmentId !== actor.departmentId)
+    )
+      throw new ForbiddenException('Chỉ được giao việc trong khoa của mình');
+    if (actor.role === 'leader') {
+      const rows = await db.query(
+        'SELECT 1 FROM organization_members om JOIN organization_teams og ON og.id=om.teamId WHERE om.userId=? AND og.leaderId=? AND og.departmentId=? AND og.active=true',
+        [user.id, actor.id, actor.departmentId],
+      );
+      if (user.id !== actor.id && !rows.length)
+        throw new ForbiddenException(
+          'Chỉ được giao việc cho thành viên nhóm của mình',
+        );
+    }
+    if (reviewerId) {
+      const reviewers = await db.query(
+        'SELECT id,role,departmentId,isActive FROM users WHERE id=?',
+        [reviewerId],
+      );
+      const r = reviewers[0];
+      if (
+        !r ||
+        !r.isActive ||
+        !['admin', 'manager', 'leader'].includes(r.role) ||
+        r.id === user.id ||
+        (r.role !== 'admin' &&
+          (user.departmentId == null || r.departmentId !== user.departmentId))
+      )
+        throw new BadRequestException(
+          'Người duyệt phải là quản lý hợp lệ và khác người thực hiện',
+        );
+    }
+    if (reviewerId) {
+      const [reviewer] = await db.query('SELECT role FROM users WHERE id=?', [
+        reviewerId,
+      ]);
+      if (reviewer?.role === 'leader') {
+        const teams = await db.query(
+          'SELECT 1 FROM organization_teams og JOIN organization_members om ON om.teamId=og.id WHERE og.leaderId=? AND om.userId=? AND og.active=true AND og.departmentId=?',
+          [reviewerId, user.id, user.departmentId],
+        );
+        if (!teams.length)
+          throw new BadRequestException(
+            'Người duyệt không quản lý nhóm của người thực hiện',
+          );
+      }
+    }
+    return user;
+  }
+  private async audit(
+    db: Db,
+    actor: WorkActor,
+    action: string,
+    task: any,
+    before: any = null,
+    after: any = null,
+  ) {
+    if (
+      [
+        'create',
+        'update',
+        'approve',
+        'reject',
+        'submit',
+        'checklist.update',
+        'checklist.add',
+        'reopen',
+      ].includes(action)
+    ) {
+      const owner = task.assigneeId ?? after?.assigneeId ?? actor.id;
+      if (owner)
+        await db.query(
+          'INSERT INTO task_logs(taskId,userId,logDate,status) VALUES(?,?,?,?)',
+          [
+            task.id,
+            owner,
+            vietnamDay(),
+            action === 'approve' || after?.status === 'done'
+              ? 'done'
+              : 'pending',
+          ],
+        );
+    }
+    if (!this.enabled()) return;
+    await db.query(
+      'INSERT INTO audit_events(actorId,actorName,departmentId,entityType,entityId,action,summary,beforeData,afterData) VALUES(?,?,?,?,?,?,?,?,?)',
+      [
+        actor.id || null,
+        actor.name ?? (actor.id ? 'Tài khoản ' + actor.id : 'Hệ thống'),
+        task.departmentId ?? null,
+        action.startsWith('template.') ? 'template' : 'task',
+        task.id,
+        action,
+        task.title ?? '',
+        before ? JSON.stringify(before) : null,
+        after ? JSON.stringify(after) : null,
+      ],
+    );
+  }
+  private async metadata(db: Db, id: number) {
+    if (this.enabled())
+      await db.query('INSERT IGNORE INTO task_operations(taskId) VALUES(?)', [
+        id,
+      ]);
+  }
+  private async insert(db: Db, dto: any, actor: WorkActor) {
+    if (!['admin', 'manager', 'leader'].includes(actor.role))
+      throw new ForbiddenException('Không được giao công việc');
+    if (dto.reviewerId) this.requireFeature();
+    const user = await this.people(
+      Number(dto.assigneeId),
+      dto.reviewerId,
+      actor,
+      db,
+    );
+    const title = String(dto.title ?? '').trim();
+    if (!title || title.length > 255)
+      throw new BadRequestException('Tiêu đề cần từ 1 đến 255 ký tự');
+    const due = dto.dueDate ? validDay(dto.dueDate) : null;
+    const result = await db.query(
+      'INSERT INTO tasks(title,assigneeId,createdById,dueDate,priority,isRecurring,status,progress,createdAt) VALUES(?,?,?,?,?,?,?, ?,NOW())',
+      [
+        title,
+        user.id,
+        actor.id,
+        due,
+        dto.priority ?? 'medium',
+        !!dto.isRecurring,
+        'todo',
+        0,
+      ],
+    );
+    const id = Number(result.insertId);
+    const checklist = Array.isArray(dto.checklist) ? dto.checklist : [];
+    if (checklist.length > 100)
+      throw new BadRequestException('Tối đa 100 mục checklist');
+    for (let i = 0; i < checklist.length; i++) {
+      const item = String(checklist[i]).trim();
+      if (!item || item.length > 255)
+        throw new BadRequestException('Mục checklist không hợp lệ');
+      assertOperationalText(item);
+      await db.query(
+        'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
+        [id, item, i],
+      );
+    }
+    await this.metadata(db, id);
+    if (this.enabled() && dto.reviewerId)
+      await db.query('UPDATE task_operations SET reviewerId=? WHERE taskId=?', [
+        dto.reviewerId,
+        id,
+      ]);
+    await this.audit(
+      db,
+      actor,
+      'create',
+      { id, title, departmentId: user.departmentId },
+      null,
+      { assigneeId: user.id, dueDate: due, reviewerId: dto.reviewerId ?? null },
+    );
+    return id;
+  }
+  async create(dto: any, actor: WorkActor) {
+    const id = await this.tx((db) => this.insert(db, dto, actor));
+    return this.findOne(id, actor);
+  }
+  async update(id: number, dto: any, actor: WorkActor) {
+    if (dto.reviewerId !== undefined)
+      throw new BadRequestException('Dùng thao tác đặt người duyệt riêng');
+    await this.tx(async (db) => {
+      const task = await this.task(id, actor, db, true);
+      if (task.locked || ['submitted', 'approved'].includes(task.approvalState))
+        throw new BadRequestException(
+          'Công việc đã khóa; cần người duyệt mở lại',
+        );
+      const manage = actor.role === 'admin' || task.createdById === actor.id;
+      const next = { ...task };
+      const changed: any = {};
+      for (const key of [
+        'title',
+        'assigneeId',
+        'dueDate',
+        'priority',
+        'isRecurring',
+      ])
+        if (
+          dto[key] !== undefined &&
+          String(dto[key] ?? '') !==
+            String(
+              key === 'dueDate'
+                ? (scalarDay(task[key]) ?? '')
+                : (task[key] ?? ''),
+            )
+        ) {
+          if (!manage)
+            throw new ForbiddenException(
+              'Chỉ người giao hoặc admin được đổi thông tin công việc',
+            );
+          changed[key] = dto[key];
+        }
+      if (changed.assigneeId && coordinationEnabled())
+        throw new BadRequestException(
+          'Dùng thao tác chuyển việc kèm lý do để thay đổi người thực hiện',
+        );
+      if (changed.assigneeId)
+        await this.people(changed.assigneeId, task.reviewerId, actor, db);
+      if (changed.title !== undefined) {
+        changed.title = String(changed.title).trim();
+        if (!changed.title || changed.title.length > 255)
+          throw new BadRequestException('Tiêu đề không hợp lệ');
+      }
+      if (changed.dueDate !== undefined)
+        changed.dueDate = validDay(changed.dueDate);
+      Object.assign(next, changed);
+      if (dto.progress !== undefined)
+        next.progress = Math.max(0, Math.min(100, Math.round(dto.progress)));
+      if (dto.status !== undefined) next.status = dto.status;
+      if (
+        next.status === 'doing' ||
+        next.status === 'done' ||
+        next.progress > Number(task.progress)
+      )
+        await assertDependenciesComplete(db, id);
+      if (next.status === 'done' || next.progress === 100) {
+        await assertTypedFieldsComplete(db, id);
+        if (task.reviewerId) {
+          if (actor.id !== task.assigneeId)
+            throw new ForbiddenException('Chỉ người thực hiện được gửi duyệt');
+          const rows = await db.query(
+            'SELECT COUNT(*) remaining FROM task_checklist_items WHERE taskId=? AND completed=false',
+            [id],
+          );
+          if (Number(rows[0].remaining))
+            throw new BadRequestException(
+              'Cần hoàn thành checklist trước khi gửi duyệt',
+            );
+          next.status = 'doing';
+          next.progress = 100;
+          await prepareSubmission(db, id);
+          await db.query(
+            "UPDATE task_operations SET approvalState='submitted',submittedAt=NOW(),rejectionReason=NULL WHERE taskId=?",
+            [id],
+          );
+        } else {
+          next.status = 'done';
+          next.progress = 100;
+        }
+      } else if (next.status === 'todo') {
+        next.progress = 0;
+      } else if (next.progress > 0) {
+        next.status = 'doing';
+      }
+      if (task.status === 'done' && next.status !== 'done')
+        await assertDependentsNotStarted(db, id);
+      if (next.status !== 'todo' || next.progress > Number(task.progress))
+        await assertNotReturned(db, id);
+      if (next.status === 'done' || next.progress === 100 || changed.assigneeId)
+        await closeTimers(db, id);
+      await db.query(
+        'UPDATE tasks SET title=?,assigneeId=?,dueDate=?,priority=?,isRecurring=?,status=?,progress=? WHERE id=?',
+        [
+          next.title,
+          next.assigneeId,
+          scalarDay(next.dueDate) ?? null,
+          next.priority,
+          !!next.isRecurring,
+          next.status,
+          next.progress,
+          id,
+        ],
+      );
+      if (this.enabled())
+        await db.query(
+          'UPDATE task_operations SET completedAt=? WHERE taskId=?',
+          [next.status === 'done' ? vietnamTimestamp() : null, id],
+        );
+      await this.audit(
+        db,
+        actor,
+        task.reviewerId && next.progress === 100 ? 'submit' : 'update',
+        task,
+        {
+          status: task.status,
+          progress: task.progress,
+          ...Object.fromEntries(Object.keys(changed).map((k) => [k, task[k]])),
+        },
+        { status: next.status, progress: next.progress, ...changed },
+      );
+    });
+    return this.findOne(id, actor);
+  }
+  async checklist(
+    taskId: number,
+    itemId: number | undefined,
+    dto: any,
+    actor: WorkActor,
+    existing?: EntityManager,
+  ) {
+    await this.tx(async (db) => {
+      const task = await this.task(taskId, actor, db, true);
+      if (['submitted', 'approved'].includes(task.approvalState))
+        throw new BadRequestException('Checklist đã khóa');
+      if (
+        actor.id !== task.assigneeId &&
+        actor.role !== 'admin' &&
+        task.createdById !== actor.id &&
+        !(await isContributor(db, taskId, actor.id))
+      )
+        throw new ForbiddenException('Không được sửa checklist');
+      if (dto.completed === true) await assertDependenciesComplete(db, taskId);
+      await assertNotReturned(db, taskId);
+      let previousItem: any = null;
+      if (itemId) {
+        const rows = await db.query(
+          'SELECT * FROM task_checklist_items WHERE id=? AND taskId=?',
+          [itemId, taskId],
+        );
+        if (!rows.length) throw new NotFoundException('Không tìm thấy mục');
+        previousItem = rows[0];
+        if (dto.title !== undefined) {
+          if (!String(dto.title).trim())
+            throw new BadRequestException('Tiêu đề trống');
+          assertOperationalText(String(dto.title));
+          await db.query('UPDATE task_checklist_items SET title=? WHERE id=?', [
+            String(dto.title).trim(),
+            itemId,
+          ]);
+        }
+        await applyFieldValue(db, rows[0], dto, actor.id, actor.role);
+        if (dto.completed !== undefined)
+          await db.query(
+            'UPDATE task_checklist_items SET completed=?,completedAt=? WHERE id=?',
+            [dto.completed, dto.completed ? vietnamTimestamp() : null, itemId],
+          );
+      } else {
+        const title = String(dto.title ?? '').trim();
+        if (!title || title.length > 255)
+          throw new BadRequestException('Mục checklist không hợp lệ');
+        assertOperationalText(title);
+        const rows = await db.query(
+          'SELECT COALESCE(MAX(sortOrder),-1)+1 position,COUNT(*) total FROM task_checklist_items WHERE taskId=?',
+          [taskId],
+        );
+        if (Number(rows[0].total) >= 100)
+          throw new BadRequestException('Tối đa 100 mục');
+        await db.query(
+          'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
+          [taskId, title, rows[0].position],
+        );
+      }
+      const count = await db.query(
+        'SELECT COUNT(*) total,SUM(completed=true) completed FROM task_checklist_items WHERE taskId=?',
+        [taskId],
+      );
+      const progress = Number(count[0].total)
+        ? Math.round(
+            (Number(count[0].completed) * 100) / Number(count[0].total),
+          )
+        : 0;
+      const status =
+        progress === 100 && !task.reviewerId
+          ? 'done'
+          : progress
+            ? 'doing'
+            : 'todo';
+      if (progress > 0) await assertDependenciesComplete(db, taskId);
+      if (task.status === 'done' && status !== 'done')
+        await assertDependentsNotStarted(db, taskId);
+      if (progress === 100) {
+        await assertTypedFieldsComplete(db, taskId);
+        await closeTimers(db, taskId);
+      }
+      await db.query('UPDATE tasks SET progress=?,status=? WHERE id=?', [
+        progress,
+        status,
+        taskId,
+      ]);
+      if (progress === 100 && task.reviewerId && task.assigneeId === actor.id)
+        await prepareSubmission(db, taskId);
+      if (this.enabled())
+        await db.query(
+          "UPDATE task_operations SET approvalState=CASE WHEN ?=100 AND reviewerId IS NOT NULL AND ?=? THEN 'submitted' ELSE 'draft' END,submittedAt=CASE WHEN ?=100 AND reviewerId IS NOT NULL AND ?=? THEN NOW() ELSE NULL END,completedAt=? WHERE taskId=?",
+          [
+            progress,
+            task.assigneeId,
+            actor.id,
+            progress,
+            task.assigneeId,
+            actor.id,
+            status === 'done' ? vietnamTimestamp() : null,
+            taskId,
+          ],
+        );
+      await this.audit(
+        db,
+        actor,
+        itemId ? 'checklist.update' : 'checklist.add',
+        task,
+        previousItem
+          ? {
+              itemId: previousItem.id,
+              title: previousItem.title,
+              completed: !!previousItem.completed,
+              numberValue: previousItem.numberValue ?? null,
+              signedById: previousItem.signedById ?? null,
+            }
+          : null,
+        {
+          itemId: itemId ?? null,
+          completed: dto.completed ?? false,
+          progress,
+          numberValue: dto.value ?? null,
+          source: dto.source === 'offline' ? 'offline' : 'online',
+          signedById: dto.sign === true ? actor.id : null,
+          title: dto.title ?? null,
+        },
+      );
+    }, existing);
+    return this.findOne(taskId, actor, existing ?? this.db);
+  }
+  async configureReview(
+    id: number,
+    reviewerId: number | undefined,
+    actor: WorkActor,
+  ) {
+    this.requireFeature();
+    await this.tx(async (db) => {
+      const task = await this.task(id, actor, db, true);
+      if (actor.role !== 'admin' && task.createdById !== actor.id)
+        throw new ForbiddenException(
+          'Chỉ người giao hoặc admin được đặt người duyệt',
+        );
+      if (['submitted', 'approved'].includes(task.approvalState))
+        throw new BadRequestException('Công việc đang khóa');
+      await assertIndependentReviewer(db, id, reviewerId);
+      if (collaborationEnabled()) {
+        const steps = await db.query(
+          'SELECT taskId FROM task_approval_steps WHERE taskId=?',
+          [id],
+        );
+        if (
+          steps.length &&
+          (task.status !== 'todo' || Number(task.progress) !== 0)
+        )
+          throw new BadRequestException(
+            'Đưa công việc về chưa bắt đầu trước khi đổi quy trình duyệt',
+          );
+        await db.query('DELETE FROM task_approval_steps WHERE taskId=?', [id]);
+      }
+      await this.people(task.assigneeId, reviewerId, actor, db);
+      await this.metadata(db, id);
+      await db.query(
+        "UPDATE task_operations SET reviewerId=?,approvalState='draft',completedAt=CASE WHEN ? IS NOT NULL THEN NULL ELSE completedAt END WHERE taskId=?",
+        [reviewerId ?? null, reviewerId ?? null, id],
+      );
+      if (reviewerId && task.status === 'done')
+        await assertDependentsNotStarted(db, id);
+      if (reviewerId && task.status === 'done')
+        await db.query("UPDATE tasks SET status='doing' WHERE id=?", [id]);
+      await this.audit(
+        db,
+        actor,
+        'review.configure',
+        task,
+        { reviewerId: task.reviewerId },
+        { reviewerId: reviewerId ?? null },
+      );
+    });
+    return this.findOne(id, actor);
+  }
+  async review(
+    id: number,
+    action: string,
+    reason: string | undefined,
+    actor: WorkActor,
+  ) {
+    this.requireFeature();
+    await this.tx(async (db) => {
+      const task = await this.task(id, actor, db, true);
+      const delegated =
+        ['approve', 'reject'].includes(action) &&
+        task.reviewerId !== actor.id &&
+        (await canReviewForOwner(db, id, actor));
+      reviewAction(
+        delegated ? { ...task, reviewerId: actor.id } : task,
+        actor,
+        action,
+        reason,
+      );
+      if (action === 'approve' || action === 'reject') {
+        await assertIndependentReviewer(db, id, actor.id);
+        await assertIndependentReviewer(db, id, task.reviewerId);
+      }
+      if (action === 'submit' || action === 'approve') {
+        await assertTypedFieldsComplete(db, id);
+        await assertNotReturned(db, id);
+        await closeTimers(db, id);
+      }
+      if (action === 'submit' || action === 'approve')
+        await assertDependenciesComplete(db, id);
+      if (action === 'reopen') await assertDependentsNotStarted(db, id);
+      await this.metadata(db, id);
+      const nextStage = await advanceApproval(
+        db,
+        task,
+        actor.id,
+        action,
+        reason,
+      );
+      if (action === 'submit') {
+        await prepareSubmission(db, id);
+        const rows = await db.query(
+          'SELECT COUNT(*) remaining FROM task_checklist_items WHERE taskId=? AND completed=false',
+          [id],
+        );
+        if (Number(rows[0].remaining) || task.progress < 100)
+          throw new BadRequestException(
+            'Cần hoàn thành toàn bộ công việc trước khi gửi duyệt',
+          );
+        await db.query(
+          "UPDATE task_operations SET approvalState='submitted',submittedAt=NOW(),rejectionReason=NULL WHERE taskId=?",
+          [id],
+        );
+      }
+      if (action === 'approve' && !nextStage) {
+        await db.query(
+          "UPDATE tasks SET status='done',progress=100 WHERE id=?",
+          [id],
+        );
+        await db.query(
+          "UPDATE task_operations SET approvalState='approved',reviewedAt=NOW(),completedAt=NOW(),rejectionReason=NULL WHERE taskId=?",
+          [id],
+        );
+      }
+      if (action === 'reject') {
+        await db.query("UPDATE tasks SET status='doing' WHERE id=?", [id]);
+        await db.query(
+          "UPDATE task_operations SET approvalState='rejected',reviewedAt=NOW(),completedAt=NULL,rejectionReason=? WHERE taskId=?",
+          [String(reason).trim().slice(0, 1000), id],
+        );
+      }
+      if (action === 'reopen') {
+        await db.query(
+          "UPDATE tasks SET status='doing',progress=LEAST(progress,99) WHERE id=?",
+          [id],
+        );
+        await db.query(
+          "UPDATE task_operations SET approvalState='draft',submittedAt=NULL,reviewedAt=NULL,completedAt=NULL WHERE taskId=?",
+          [id],
+        );
+      }
+      await this.audit(
+        db,
+        actor,
+        action,
+        task,
+        { approvalState: task.approvalState },
+        {
+          reason: reason?.trim().slice(0, 1000) ?? null,
+          delegatedFor: delegated ? task.reviewerId : null,
+        },
+      );
+    });
+    return this.findOne(id, actor);
+  }
+  async remove(id: number, actor: WorkActor) {
+    await this.tx(async (db) => {
+      const task = await this.task(id, actor, db, true);
+      if (actor.role !== 'admin' && task.createdById !== actor.id)
+        throw new ForbiddenException('Chỉ người giao hoặc admin được xóa');
+      if (!this.enabled())
+        throw new ServiceUnavailableException(
+          'Cần cập nhật schema để xóa an toàn qua thùng rác',
+        );
+      await assertDependentsNotStarted(db, id);
+      await closeTimers(db, id);
+      await this.metadata(db, id);
+      await db.query(
+        'UPDATE task_operations SET deletedAt=NOW() WHERE taskId=?',
+        [id],
+      );
+      await this.audit(
+        db,
+        actor,
+        'delete',
+        task,
+        { status: task.status },
+        null,
+      );
+    });
+    return { deleted: true };
+  }
+  async restore(id: number, actor: WorkActor) {
+    this.requireFeature();
+    await this.tx(async (db) => {
+      const task = await this.task(id, actor, db, true, true);
+      if (actor.role !== 'admin' && task.createdById !== actor.id)
+        throw new ForbiddenException('Không được khôi phục');
+      if (task.status !== 'todo' || Number(task.progress) > 0)
+        await assertDependenciesComplete(db, id);
+      await db.query(
+        'UPDATE task_operations SET deletedAt=NULL WHERE taskId=?',
+        [id],
+      );
+      await this.audit(db, actor, 'restore', task);
+    });
+    return this.findOne(id, actor);
+  }
+  async activity(actor: WorkActor, query: any) {
+    this.requireFeature();
+    if (!['admin', 'manager'].includes(actor.role))
+      throw new ForbiddenException('Không được đọc nhật ký quản lý');
+    const values: any[] = [];
+    let where = '1=1';
+    if (actor.role !== 'admin') {
+      where = 'departmentId=?';
+      values.push(actor.departmentId ?? -1);
+    }
+    if (query.entityId) {
+      where += ' AND entityId=?';
+      values.push(Number(query.entityId));
+    }
+    const page = Math.max(
+        1,
+        Math.min(100000, Math.floor(Number(query.page) || 1)),
+      ),
+      limit = 25;
+    const count = await this.db.query(
+      'SELECT COUNT(*) total FROM audit_events WHERE ' + where,
+      values,
+    );
+    const rows = await this.db.query(
+      "SELECT *,DATE_FORMAT(createdAt,'%Y-%m-%dT%H:%i:%s+07:00') createdAt FROM audit_events WHERE " +
+        where +
+        ' ORDER BY id DESC LIMIT ? OFFSET ?',
+      [...values, limit, (page - 1) * limit],
+    );
+    return {
+      items: rows.map((row) => ({
+        ...row,
+        beforeData: decode(row.beforeData),
+        afterData: decode(row.afterData),
+      })),
+      total: Number(count[0].total),
+      page,
+      limit,
+    };
+  }
+  async lookups(actor: WorkActor) {
+    if (!['admin', 'manager', 'leader'].includes(actor.role))
+      throw new ForbiddenException();
+    const scope = workScope(actor);
+    const assignees = await this.db.query(
+      "SELECT u.id,u.name,u.role,u.departmentId FROM users u WHERE u.isActive=true AND u.role<>'viewer' AND " +
+        scope.sql.replaceAll('t.assigneeId', 'u.id') +
+        ' ORDER BY u.name',
+      scope.values,
+    );
+    const reviewers = await this.db.query(
+      "SELECT id,name,role,departmentId FROM users WHERE isActive=true AND role IN ('admin','manager','leader')" +
+        (actor.role === 'admin'
+          ? ''
+          : " AND (role='admin' OR departmentId=?)") +
+        ' ORDER BY name',
+      actor.role === 'admin' ? [] : [actor.departmentId ?? -1],
+    );
+    return { assignees, reviewers };
+  }
+  async templates(actor: WorkActor) {
+    this.requireFeature();
+    if (!['admin', 'manager', 'leader'].includes(actor.role))
+      throw new ForbiddenException('Không được đọc mẫu');
+    const rows = await this.db.query(
+      'SELECT * FROM task_templates' +
+        (actor.role === 'admin'
+          ? ''
+          : actor.role === 'leader'
+            ? ' WHERE departmentId=? AND createdById=?'
+            : ' WHERE departmentId=?') +
+        ' ORDER BY id DESC',
+      actor.role === 'admin'
+        ? []
+        : actor.role === 'leader'
+          ? [actor.departmentId ?? -1, actor.id]
+          : [actor.departmentId ?? -1],
+    );
+    return rows.map((r) => ({
+      ...r,
+      checklist: decode(r.checklist),
+      active: !!r.active,
+      nextRun: scalarDay(r.nextRun),
+      anchorDate: scalarDay(r.anchorDate),
+    }));
+  }
+  async saveTemplate(id: number | undefined, dto: any, actor: WorkActor) {
+    this.requireFeature();
+    if (!['admin', 'manager', 'leader'].includes(actor.role))
+      throw new ForbiddenException('Không được sửa mẫu');
+    return this.tx(async (db) => {
+      let old: any;
+      if (id) {
+        const rows = await db.query(
+          'SELECT * FROM task_templates WHERE id=? FOR UPDATE',
+          [id],
+        );
+        old = rows[0];
+        if (
+          !old ||
+          (actor.role !== 'admin' &&
+            (old.departmentId !== actor.departmentId ||
+              (actor.role === 'leader' && old.createdById !== actor.id)))
+        )
+          throw new NotFoundException('Không tìm thấy mẫu');
+      }
+      const user = await this.people(dto.assigneeId, dto.reviewerId, actor, db);
+      const start = validDay(dto.startDate);
+      const changedSchedule = !old || start !== scalarDay(old.anchorDate);
+      if (changedSchedule && start < vietnamDay())
+        throw new BadRequestException('Ngày bắt đầu mới không được ở quá khứ');
+      if (!id && start < vietnamDay())
+        throw new BadRequestException('Ngày bắt đầu không được ở quá khứ');
+      nextOccurrence(start, dto.cadence, start);
+      const checklist = (dto.checklist ?? [])
+        .map((s: string) => s.trim())
+        .filter(Boolean);
+      assertOperationalText(dto.title, ...checklist);
+      if (
+        !dto.title?.trim() ||
+        dto.title.length > 255 ||
+        checklist.length > 100 ||
+        checklist.some((s: string) => s.length > 255)
+      )
+        throw new BadRequestException('Mẫu checklist không hợp lệ');
+      const version = Number(old?.version ?? 0) + 1;
+      const values = [
+        dto.title.trim(),
+        user.id,
+        actor.id,
+        user.departmentId ?? null,
+        dto.reviewerId ?? null,
+        dto.priority ?? 'medium',
+        dto.cadence,
+        start,
+        old && !changedSchedule ? scalarDay(old.nextRun) : start,
+        dto.active !== false,
+        version,
+        JSON.stringify(checklist),
+      ];
+      if (id)
+        await db.query(
+          'UPDATE task_templates SET title=?,assigneeId=?,createdById=?,departmentId=?,reviewerId=?,priority=?,cadence=?,anchorDate=?,nextRun=?,active=?,version=?,checklist=? WHERE id=?',
+          [...values, id],
+        );
+      else {
+        const r = await db.query(
+          'INSERT INTO task_templates(title,assigneeId,createdById,departmentId,reviewerId,priority,cadence,anchorDate,nextRun,active,version,checklist) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+          values,
+        );
+        id = Number(r.insertId);
+      }
+      await db.query(
+        'INSERT INTO task_template_versions(templateId,version,snapshot) VALUES(?,?,?)',
+        [id, version, JSON.stringify({ ...dto, checklist })],
+      );
+      await this.audit(
+        db,
+        actor,
+        old ? 'template.update' : 'template.create',
+        { id, title: dto.title, departmentId: user.departmentId },
+        old ? { version: old.version } : null,
+        { version },
+      );
+      return { id, version };
+    });
+  }
+  async generateDue(actor?: WorkActor) {
+    this.requireFeature();
+    if (actor && !['admin', 'manager', 'leader'].includes(actor.role))
+      throw new ForbiddenException();
+    const today = vietnamDay();
+    const rows = await this.db.query(
+      'SELECT id FROM task_templates WHERE active=true AND nextRun<=?' +
+        (actor && actor.role === 'leader'
+          ? ' AND departmentId=? AND createdById=?'
+          : actor && actor.role !== 'admin'
+            ? ' AND departmentId=?'
+            : '') +
+        ' ORDER BY nextRun,id LIMIT 100',
+      actor?.role === 'leader'
+        ? [today, actor.departmentId ?? -1, actor.id]
+        : actor && actor.role !== 'admin'
+          ? [today, actor.departmentId ?? -1]
+          : [today],
+    );
+    let generated = 0;
+    for (const row of rows)
+      await this.tx(async (db) => {
+        const locked = await db.query(
+          'SELECT * FROM task_templates WHERE id=? FOR UPDATE',
+          [row.id],
+        );
+        const template = locked[0];
+        if (
+          !template ||
+          !template.active ||
+          scalarDay(template.nextRun) > today
+        )
+          return;
+        const day = scalarDay(template.nextRun);
+        const existing = await db.query(
+          'SELECT taskId FROM task_occurrences WHERE templateId=? AND occurrenceDate=?',
+          [template.id, day],
+        );
+        if (!existing.length) {
+          const creators = await db.query(
+            'SELECT id,name,role,departmentId,isActive FROM users WHERE id=?',
+            [template.createdById],
+          );
+          const owner = creators[0];
+          if (
+            !owner?.isActive ||
+            !['admin', 'manager', 'leader'].includes(owner.role)
+          ) {
+            await db.query(
+              'UPDATE task_templates SET active=false,lastError=? WHERE id=?',
+              ['Người tạo không còn quyền quản lý', template.id],
+            );
+            return;
+          }
+          try {
+            await this.people(
+              template.assigneeId,
+              template.reviewerId ?? undefined,
+              owner,
+              db,
+            );
+          } catch {
+            await db.query(
+              'UPDATE task_templates SET active=false,lastError=? WHERE id=?',
+              [
+                'Người thực hiện hoặc người duyệt không còn hợp lệ',
+                template.id,
+              ],
+            );
+            return;
+          }
+          const taskId = await this.insert(
+            db,
+            {
+              ...template,
+              dueDate: day,
+              checklist: decode(template.checklist),
+              isRecurring: true,
+            },
+            owner,
+          );
+          await db.query(
+            'INSERT INTO task_occurrences(templateId,occurrenceDate,taskId,templateVersion) VALUES(?,?,?,?)',
+            [template.id, day, taskId, template.version],
+          );
+          generated++;
+        }
+        await db.query(
+          'UPDATE task_templates SET nextRun=?,lastError=NULL WHERE id=?',
+          [
+            nextOccurrence(
+              day,
+              template.cadence,
+              scalarDay(template.anchorDate),
+            ),
+            template.id,
+          ],
+        );
+      });
+    return { generated };
+  }
+}

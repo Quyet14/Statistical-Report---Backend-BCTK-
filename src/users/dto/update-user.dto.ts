@@ -6,6 +6,7 @@ import {
   IsEnum,
   IsOptional,
   IsString,
+  MaxLength,
   MinLength,
 } from 'class-validator';
 
@@ -20,12 +21,17 @@ export class UpdateUserDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
+  employeeCode?: string | null;
+
+  @IsOptional()
+  @IsString()
   @MinLength(6)
   password?: string;
 
   @IsOptional()
-  @IsEnum(['admin', 'manager', 'staff'])
-  role?: 'admin' | 'manager' | 'staff';
+  @IsEnum(['admin', 'manager', 'staff', 'leader', 'viewer'])
+  role?: 'admin' | 'manager' | 'staff' | 'leader' | 'viewer';
 
   @IsOptional()
   @IsInt()

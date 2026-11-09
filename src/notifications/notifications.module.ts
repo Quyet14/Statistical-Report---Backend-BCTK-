@@ -1,3 +1,4 @@
+import { NotificationPreferencesController } from './notification-preferences.controller';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { TaskEntity } from '../tasks/entities/task.entity';
@@ -7,7 +8,7 @@ import { NotificationsService } from './notifications.service';
 
 @Module({
   imports: [TypeOrmModule.forFeature([NotificationEntity, TaskEntity])],
-  controllers: [NotificationsController],
+  controllers: [NotificationsController, NotificationPreferencesController],
   providers: [NotificationsService],
 })
 export class NotificationsModule {}

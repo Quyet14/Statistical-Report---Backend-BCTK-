@@ -23,16 +23,27 @@ export class KpiController {
     @Param('id', ParseIntPipe) id: number,
     @Req() req: { user: AuthenticatedUser },
     @Query('period') period = 'month',
+    @Query('date') date?: string,
   ) {
-    return this.kpiService.getUserKpi(id, period as 'week' | 'month', req.user);
+    return this.kpiService.getUserKpi(
+      id,
+      period as 'week' | 'month' | 'quarter' | 'year',
+      req.user,
+      date,
+    );
   }
 
   @Get('ranking')
-  @Roles('admin', 'manager')
+  @Roles('admin', 'manager', 'leader', 'viewer')
   getRanking(
     @Req() req: { user: AuthenticatedUser },
     @Query('period') period = 'month',
+    @Query('date') date?: string,
   ) {
-    return this.kpiService.getRanking(period as 'week' | 'month', req.user);
+    return this.kpiService.getRanking(
+      period as 'week' | 'month' | 'quarter' | 'year',
+      req.user,
+      date,
+    );
   }
 }

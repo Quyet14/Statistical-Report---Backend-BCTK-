@@ -1,3 +1,4 @@
+import { AccountSessionsController } from './account-sessions.controller';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
@@ -11,7 +12,7 @@ import { OtpTokenEntity } from './entities/otp-token.entity';
 
 @Module({
   imports: [UsersModule, TypeOrmModule.forFeature([OtpTokenEntity])],
-  controllers: [AuthController],
+  controllers: [AuthController, AccountSessionsController],
   providers: [
     AuthService,
     RefreshSessions,

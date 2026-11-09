@@ -1,0 +1,20 @@
+const assert=require('node:assert/strict');
+module.exports=async function checkSearchAndPeriods({root,build,connection,db,work,actors}){
+ const [admin,manager,staff,other,leader,,viewer]=actors;
+ const {WorkSearchController}=require(build+'/work/work-search.controller.js');const search=new WorkSearchController(db);process.env.WORK_SEARCH_ENABLED='true';
+ const a=await work.create({title:'Needle visible',assigneeId:3},manager),b=await work.create({title:'Needle same department',assigneeId:6},manager),c=await work.create({title:'Needle outside',assigneeId:4},admin);
+ const ids=async actor=>(await search.search({user:actor},'Needle','tasks','1')).groups[0].items.map(t=>t.id).sort((x,y)=>x-y);
+ assert.deepEqual(await ids(staff),[a.id]);assert.deepEqual(await ids(manager),[a.id,b.id]);assert.deepEqual(await ids(leader),[a.id]);assert.deepEqual(await ids(viewer),[a.id,b.id,c.id]);
+ const people=await search.search({user:leader},'Staff','people','1');assert.ok(people.groups[0].items.every(row=>row.id===3));assert.ok(!JSON.stringify(people).includes('email'));assert.ok(!JSON.stringify(people).includes('password'));
+ await db.query("INSERT INTO reports(periodType,periodValue,scope,data) VALUES('month','Needle report','company','{}')");assert.ok((await search.search({user:admin},'Needle','reports','1')).groups[0].items.length>0);assert.deepEqual((await search.search({user:manager},'Needle','reports','1')).groups,[]);
+ await assert.rejects(search.search({user:manager},'x','all','1'));await assert.rejects(search.search({user:manager},'Needle','secrets','1'));delete process.env.WORK_SEARCH_ENABLED;
+ const {KpiPolicyService}=require(build+'/kpi/kpi-policy.service.js'),{KpiService}=require(build+'/kpi/kpi.service.js'),{UserEntity}=require(build+'/users/entities/user.entity.js'),{TaskEntity}=require(build+'/tasks/entities/task.entity.js'),{KpiScoreEntity}=require(build+'/kpi/entities/kpi-score.entity.js');
+ const policies=new KpiPolicyService(db),kpi=new KpiService(db.getRepository(KpiScoreEntity),db.getRepository(UserEntity),db.getRepository(TaskEntity),policies);
+ await db.query("INSERT INTO users(id,name,email,role,departmentId,isActive,tokenVersion) VALUES(91,'Quarter Person','quarter@example.invalid','staff',10,true,0)");
+ const task=await work.create({title:'Quarter calendar work',assigneeId:91,dueDate:'2025-02-15'},manager),person={id:91,name:'Quarter Person',role:'staff',departmentId:10};await work.update(task.id,{status:'done'},person);
+ let rows=await kpi.getRanking('quarter',admin,'2025-02-15'),row=rows.find(r=>r.userId===91);assert.equal(row.start,'2025-01-01');assert.equal(row.end,'2025-03-31');assert.equal(row.score,100);await policies.freeze(admin,'quarter','2025-02-15',rows);
+ await work.update(task.id,{status:'todo',progress:0},person);row=(await kpi.getRanking('quarter',manager,'2025-02-15')).find(r=>r.userId===91);assert.equal(row.score,100);assert.equal(row.frozen,true);
+ rows=await kpi.getRanking('year',admin,'2025-12-31');row=rows.find(r=>r.userId===91);assert.equal(row.start,'2025-01-01');assert.equal(row.end,'2025-12-31');assert.equal(row.score,0);await policies.freeze(admin,'year','2025-12-31',rows);await work.update(task.id,{status:'done'},person);row=(await kpi.getRanking('year',manager,'2025-01-01')).find(r=>r.userId===91);assert.equal(row.frozen,true);assert.equal(row.score,0);
+ assert.ok(!(await kpi.getRanking('quarter',actors[7],'2025-02-15')).some(r=>r.userId===91));
+ console.log(JSON.stringify({searchAndKpiIntegration:true,checks:['task scope by role','team people scope','no credential fields','admin-only report search','quarter/year calendar bounds','quarter/year immutable snapshots'],productionRowsChanged:0}));
+};

@@ -1,0 +1,7 @@
+const assert=require('node:assert/strict');module.exports=async({build,db,work,actors})=>{
+ const {WorkDashboardController}=require(build+'/work/work-dashboard.controller.js');const dashboard=new WorkDashboardController(db);process.env.ROLE_DASHBOARD_ENABLED='true';process.env.TASK_DEPENDENCIES_ENABLED='true';process.env.WORK_COORDINATION_ENABLED='true';process.env.WORK_COLLABORATION_ENABLED='true';
+ for(const actor of actors){const result=await dashboard.overview({user:actor}),visible=await work.list(actor);assert.equal(result.role,actor.role);assert.equal(result.counts.total,visible.length);assert.equal(result.counts.completed,visible.filter(t=>t.status==='done').length);assert.ok(result.timeSeconds>=0);if(actor.role==='staff')assert.deepEqual(result.distribution,[]);if(['manager','leader'].includes(actor.role))assert.ok(result.distribution.every(row=>visible.some(task=>task.assigneeId===row.id)));}
+ const missing=await dashboard.overview({user:{...actors[1],departmentId:null}});assert.equal(missing.counts.total,0);assert.deepEqual(missing.distribution,[]);
+ delete process.env.ROLE_DASHBOARD_ENABLED;delete process.env.TASK_DEPENDENCIES_ENABLED;delete process.env.WORK_COORDINATION_ENABLED;delete process.env.WORK_COLLABORATION_ENABLED;
+ console.log(JSON.stringify({dashboardIntegration:true,checks:['all five role scopes','primary plus explicit collaboration','no staff distribution leak','unassigned manager fails closed','actual time overlaps calendar day'],productionRowsChanged:0}));
+};

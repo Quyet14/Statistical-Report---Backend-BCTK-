@@ -1,0 +1,19 @@
+import { BadRequestException } from '@nestjs/common';
+
+const patientDataLabels =
+  /\b(patient(?:\s+name|\s+id)?|medical\s+record|mrn|national\s+id|insurance\s+number|benh\s+nhan|nguoi\s+benh|benh\s+an|ma\s+bn|bao\s+hiem\s+y\s+te|cccd|cmnd|ngay\s+sinh)\b/i;
+
+export function assertOperationalText(
+  ...values: Array<string | null | undefined>
+) {
+  const text = values.filter(Boolean).join(' ');
+  const normalized = text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+  if (patientDataLabels.test(normalized))
+    throw new BadRequestException(
+      'Không nhập thông tin nhận diện người bệnh vào checklist hoặc nội dung vận hành',
+    );
+}

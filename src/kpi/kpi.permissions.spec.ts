@@ -14,6 +14,7 @@ import { AuthController } from '../auth/auth.controller';
 import { AuthService } from '../auth/auth.service';
 import { UsersController } from '../users/users.controller';
 import { UsersService } from '../users/users.service';
+import { EmployeeImportService } from '../users/employee-import.service';
 
 describe('Current permissions and KPI isolation (HTTP)', () => {
   let app: INestApplication;
@@ -106,6 +107,7 @@ describe('Current permissions and KPI isolation (HTTP)', () => {
         },
         { provide: AuthService, useValue: {} },
         { provide: UsersService, useValue: { update: updateUser } },
+        { provide: EmployeeImportService, useValue: {} },
       ],
     }).compile();
     app = moduleRef.createNestApplication();

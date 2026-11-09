@@ -1,18 +1,12 @@
 import { Injectable } from '@nestjs/common';
-
+import { ReportsService } from './reports.service';
 @Injectable()
 export class ReportsCron {
-  async generateWeeklyReports() {
-    return {
-      message: 'Weekly report generation triggered',
-      period: 'week',
-    };
+  constructor(private readonly reports: ReportsService) {}
+  generateWeeklyReports() {
+    return this.reports.generate('week');
   }
-
-  async generateMonthlyReports() {
-    return {
-      message: 'Monthly report generation triggered',
-      period: 'month',
-    };
+  generateMonthlyReports() {
+    return this.reports.generate('month');
   }
 }

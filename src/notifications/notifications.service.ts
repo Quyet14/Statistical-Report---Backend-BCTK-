@@ -1,4 +1,10 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { collaborationEnabled } from '../work/work-collaboration-policy';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TaskEntity } from '../tasks/entities/task.entity';
@@ -16,10 +22,20 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit() {
-    await this.createTaskReminders();
+    await this.createTaskReminders().catch(() =>
+      Logger.warn(
+        'Task reminder generation failed; will retry',
+        'Notifications',
+      ),
+    );
     this.reminderInterval = setInterval(
       () => {
-        void this.createTaskReminders();
+        void this.createTaskReminders().catch(() =>
+          Logger.warn(
+            'Task reminder generation failed; will retry',
+            'Notifications',
+          ),
+        );
       },
       15 * 60 * 1000,
     );
@@ -52,8 +68,36 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   async createTaskReminders() {
     const today = this.getVietnamDate();
     const tomorrow = this.addDays(today, 1);
-    const tasks = await this.tasksRepository.find();
+    const tasks =
+      process.env.WORK_FOUNDATION_ENABLED === 'true'
+        ? await this.tasksRepository
+            .createQueryBuilder('task')
+            .leftJoin(
+              'task_operations',
+              'operation',
+              'operation.taskId=task.id',
+            )
+            .where('operation.deletedAt IS NULL')
+            .andWhere('task.status != :status', { status: 'done' })
+            .andWhere('task.dueDate <= :date', { date: tomorrow })
+            .getMany()
+        : await this.tasksRepository.find();
 
+    const preferences = new Map<number, any>();
+    if (collaborationEnabled() && tasks.length) {
+      const ids = [
+        ...new Set(tasks.map((task) => task.assigneeId).filter(Boolean)),
+      ];
+      if (ids.length) {
+        const rows = await this.notificationsRepository.query(
+          'SELECT userId,upcoming,overdue FROM notification_preferences WHERE userId IN (' +
+            ids.map(() => '?').join(',') +
+            ')',
+          ids,
+        );
+        rows.forEach((row: any) => preferences.set(row.userId, row));
+      }
+    }
     for (const task of tasks) {
       if (!task.assigneeId || task.status === 'done' || !task.dueDate) continue;
 
@@ -65,6 +109,11 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
             ? 'upcoming'
             : undefined;
       if (!type) continue;
+      if (
+        preferences.get(task.assigneeId)?.[type] === 0 ||
+        preferences.get(task.assigneeId)?.[type] === false
+      )
+        continue;
 
       const title = type === 'overdue' ? 'Task đã quá hạn' : 'Task sắp đến hạn';
       const message =
@@ -72,23 +121,20 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
           ? `Task "${task.title}" đã quá hạn từ ${dueDate}.`
           : `Task "${task.title}" cần hoàn thành trước ${dueDate}.`;
 
-      const existing = await this.notificationsRepository.findOneBy({
-        taskId: task.id,
-        userId: task.assigneeId,
-        notificationDate: today,
-      });
-      if (!existing) {
-        await this.notificationsRepository.save(
-          this.notificationsRepository.create({
-            taskId: task.id,
-            userId: task.assigneeId,
-            title,
-            message,
-            type,
-            notificationDate: today,
-          }),
-        );
-      }
+      await this.notificationsRepository
+        .createQueryBuilder()
+        .insert()
+        .values({
+          taskId: task.id,
+          userId: task.assigneeId,
+          title,
+          message,
+          type,
+          notificationDate: today,
+        })
+        .orIgnore()
+        .updateEntity(false)
+        .execute();
     }
   }
 

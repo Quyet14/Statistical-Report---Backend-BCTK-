@@ -1,4 +1,10 @@
-import { Matches, IsEmail, IsString, IsBoolean, IsOptional } from 'class-validator';
+import {
+  Matches,
+  IsEmail,
+  IsString,
+  IsBoolean,
+  IsOptional,
+} from 'class-validator';
 import { DeviceDto } from './device.dto';
 
 export class VerifyLoginOtpDto extends DeviceDto {

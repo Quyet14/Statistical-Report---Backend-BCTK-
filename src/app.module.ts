@@ -1,3 +1,5 @@
+import { OrganizationModule } from './organization/organization.module';
+import { AdvancedOperationsModule } from './advanced-operations/advanced-operations.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -46,6 +48,8 @@ import { validateSecurityEnvironment } from './common/security-config';
     KpiModule,
     ReportsModule,
     NotificationsModule,
+    OrganizationModule,
+    AdvancedOperationsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -1,3 +1,5 @@
+import { KpiPolicyController } from './kpi-policy.controller';
+import { KpiPolicyService } from './kpi-policy.service';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { KpiController } from './kpi.controller';
@@ -8,8 +10,8 @@ import { TaskEntity } from '../tasks/entities/task.entity';
 
 @Module({
   imports: [TypeOrmModule.forFeature([KpiScoreEntity, UserEntity, TaskEntity])],
-  controllers: [KpiController],
-  providers: [KpiService],
+  controllers: [KpiController, KpiPolicyController],
+  providers: [KpiService, KpiPolicyService],
   exports: [KpiService],
 })
 export class KpiModule {}

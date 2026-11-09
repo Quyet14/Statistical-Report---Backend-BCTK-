@@ -1,5 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import type { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { trustedClientMiddleware, type ClientRequest } from './trusted-client';
@@ -13,7 +14,7 @@ export function configureSecurity(
 ) {
   const expressApp = app as NestExpressApplication;
   expressApp.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-CareOps-Backend', 'nest-v1');
     next();
   });
@@ -46,7 +47,7 @@ export function configureSecurity(
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
   });
-  app.use((req, res, next) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === 'GET' && req.url === '/health/ready')
       return res.status(ready() ? 200 : 503).json({ ready: ready() });
     if (!ready())
@@ -103,14 +104,21 @@ export function configureSecurity(
       standardHeaders: 'draft-8',
       legacyHeaders: false,
       passOnStoreError: false,
-      skip: (req) =>
+      skip: (req: Request) =>
         req.method === 'GET' ||
         req.method === 'OPTIONS' ||
-        typeof req.body?.email !== 'string',
-      keyGenerator: (req) =>
-        createHash('sha256')
-          .update(String(req.body.email).trim().toLowerCase())
-          .digest('hex'),
+        typeof (req.body as { email?: unknown } | undefined)?.email !==
+          'string',
+      keyGenerator: (req: Request) => {
+        const body = req.body as { email?: string } | undefined;
+        return createHash('sha256')
+          .update(
+            String(body?.email ?? '')
+              .trim()
+              .toLowerCase(),
+          )
+          .digest('hex');
+      },
     }),
   );
   app.useGlobalPipes(
