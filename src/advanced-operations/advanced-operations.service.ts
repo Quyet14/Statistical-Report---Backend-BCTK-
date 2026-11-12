@@ -31,9 +31,11 @@ type AdvancedRecord = {
   departmentId: number;
   kind: AdvancedKind;
   title: string;
+  titleEn?: string | null;
   ownerId: number | null;
   createdById: number;
   description: string | null;
+  descriptionEn?: string | null;
   status: string;
   version: number;
   payload: Payload;
@@ -121,6 +123,7 @@ export function validateAdvancedPayload(kind: AdvancedKind, payload: Payload) {
   switch (kind) {
     case 'sop':
       requiredText('content', 10);
+      if (payload.contentEn !== undefined) requiredText('contentEn', 0);
       break;
     case 'shift': {
       if (!validDateTime(payload.startsAt) || !validDateTime(payload.endsAt))
@@ -634,12 +637,35 @@ export class AdvancedOperationsService
     this.ready();
     this.ensureDepartment(actor, Number(dto.departmentId));
     const title = text(dto.title);
+    const titleEn = text(dto.titleEn);
     const description = text(dto.description);
-    if (!title || title.length > 200 || description.length > 4000)
+    const descriptionEn = text(dto.descriptionEn);
+    if (
+      !title ||
+      title.length > 200 ||
+      titleEn.length > 200 ||
+      description.length > 4000 ||
+      descriptionEn.length > 4000
+    )
       throw new BadRequestException('Tiêu đề hoặc mô tả không hợp lệ');
-    assertOperationalText(title, description);
+    assertOperationalText(title, titleEn, description, descriptionEn);
     const payload = validateAdvancedPayload(dto.kind, dto.payload);
     assertTextValues(payload);
+    const hasEnglishContent =
+      !!titleEn ||
+      !!descriptionEn ||
+      (typeof payload.contentEn === 'string' && !!text(payload.contentEn));
+    const hasBilingualFields =
+      Object.prototype.hasOwnProperty.call(dto, 'titleEn') ||
+      Object.prototype.hasOwnProperty.call(dto, 'descriptionEn') ||
+      Object.prototype.hasOwnProperty.call(payload, 'contentEn');
+    if (
+      hasEnglishContent &&
+      process.env.BILINGUAL_CONTENT_ENABLED !== 'true'
+    )
+      throw new ServiceUnavailableException(
+        'Trường tiếng Anh chưa được bật trên máy chủ',
+      );
     if (['shift', 'training'].includes(dto.kind) && dto.ownerId == null)
       throw new BadRequestException('Cần chọn nhân viên phụ trách');
     const requestedStatus = dto.kind === 'automation' ? 'paused' : dto.status;
@@ -707,39 +733,77 @@ export class AdvancedOperationsService
           departmentId: Number(dto.departmentId),
           ownerId,
           title,
+          titleEn: titleEn || null,
           description: description || null,
+          descriptionEn: descriptionEn || null,
           status,
           version: nextVersion,
           payload,
         };
-        await manager.query(
-          'UPDATE advanced_records SET ownerId=?,title=?,description=?,status=?,version=?,payload=? WHERE id=?',
-          [
-            ownerId,
-            title,
-            description || null,
-            status,
-            nextVersion,
-            JSON.stringify(payload),
-            id,
-          ],
-        );
+        if (
+          hasBilingualFields &&
+          process.env.BILINGUAL_CONTENT_ENABLED === 'true'
+        ) {
+          await manager.query(
+            'UPDATE advanced_records SET ownerId=?,title=?,titleEn=?,description=?,descriptionEn=?,status=?,version=?,payload=? WHERE id=?',
+            [
+              ownerId,
+              title,
+              titleEn || null,
+              description || null,
+              descriptionEn || null,
+              status,
+              nextVersion,
+              JSON.stringify(payload),
+              id,
+            ],
+          );
+        } else {
+          await manager.query(
+            'UPDATE advanced_records SET ownerId=?,title=?,description=?,status=?,version=?,payload=? WHERE id=?',
+            [
+              ownerId,
+              title,
+              description || null,
+              status,
+              nextVersion,
+              JSON.stringify(payload),
+              id,
+            ],
+          );
+        }
         record = next;
       } else {
         const status = requestedStatus ?? 'draft';
-        const result = await manager.query(
-          'INSERT INTO advanced_records(kind,departmentId,ownerId,createdById,title,description,status,payload) VALUES(?,?,?,?,?,?,?,?)',
-          [
-            dto.kind,
-            dto.departmentId,
-            ownerId,
-            actor.id,
-            title,
-            description || null,
-            status,
-            JSON.stringify(payload),
-          ],
-        );
+        const result = hasEnglishContent
+          ? await manager.query(
+              'INSERT INTO advanced_records(kind,departmentId,ownerId,createdById,title,titleEn,description,descriptionEn,status,payload) VALUES(?,?,?,?,?,?,?,?,?,?)',
+              [
+                dto.kind,
+                dto.departmentId,
+                ownerId,
+                actor.id,
+                title,
+                titleEn || null,
+                description || null,
+                descriptionEn || null,
+                status,
+                JSON.stringify(payload),
+              ],
+            )
+          : await manager.query(
+              'INSERT INTO advanced_records(kind,departmentId,ownerId,createdById,title,description,status,payload) VALUES(?,?,?,?,?,?,?,?)',
+              [
+                dto.kind,
+                dto.departmentId,
+                ownerId,
+                actor.id,
+                title,
+                description || null,
+                status,
+                JSON.stringify(payload),
+              ],
+            );
         record = {
           id: Number(result.insertId),
           kind: dto.kind,
@@ -747,7 +811,9 @@ export class AdvancedOperationsService
           ownerId,
           createdById: actor.id,
           title,
+          titleEn: titleEn || null,
           description: description || null,
+          descriptionEn: descriptionEn || null,
           status,
           version: 1,
           payload,

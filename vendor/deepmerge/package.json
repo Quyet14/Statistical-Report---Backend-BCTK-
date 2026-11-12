@@ -1,0 +1,14 @@
+{
+  "name": "deepmerge",
+  "version": "4.3.1-careops.1",
+  "private": true,
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "LICENSE",
+    "README.md"
+  ]
+}

@@ -15,6 +15,7 @@ import { TasksModule } from './tasks/tasks.module';
 import { UsersModule } from './users/users.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { validateSecurityEnvironment } from './common/security-config';
+import { I18nModule } from './i18n/i18n.module';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { validateSecurityEnvironment } from './common/security-config';
     KpiModule,
     ReportsModule,
     NotificationsModule,
+    I18nModule,
     OrganizationModule,
     AdvancedOperationsModule,
   ],

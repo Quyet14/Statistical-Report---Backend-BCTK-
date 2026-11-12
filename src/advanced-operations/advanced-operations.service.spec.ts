@@ -24,6 +24,18 @@ describe('Advanced operations payloads and automation', () => {
 
   it('validates SOP, schedule, training, inspection, OKR, rule, and survey payloads', () => {
     expect(() =>
+      validateAdvancedPayload('sop', {
+        content: 'Nội dung SOP đủ độ dài',
+        contentEn: 'SOP content with enough detail',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateAdvancedPayload('sop', {
+        content: 'Nội dung SOP đủ độ dài',
+        contentEn: 'x'.repeat(4001),
+      }),
+    ).toThrow(BadRequestException);
+    expect(() =>
       validateAdvancedPayload('sop', { content: 'short' }),
     ).toThrow(BadRequestException);
     expect(() =>

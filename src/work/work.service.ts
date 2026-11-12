@@ -427,33 +427,78 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
     const title = String(dto.title ?? '').trim();
     if (!title || title.length > 255)
       throw new BadRequestException('Tiêu đề cần từ 1 đến 255 ký tự');
+    const titleEn = String(dto.titleEn ?? '').trim();
+    if (titleEn.length > 255)
+      throw new BadRequestException('Tiêu đề tiếng Anh không hợp lệ');
+    assertOperationalText(titleEn);
     const due = dto.dueDate ? validDay(dto.dueDate) : null;
-    const result = await db.query(
-      'INSERT INTO tasks(title,assigneeId,createdById,dueDate,priority,isRecurring,status,progress,createdAt) VALUES(?,?,?,?,?,?,?, ?,NOW())',
-      [
-        title,
-        user.id,
-        actor.id,
-        due,
-        dto.priority ?? 'medium',
-        !!dto.isRecurring,
-        'todo',
-        0,
-      ],
-    );
+    if (titleEn && process.env.BILINGUAL_CONTENT_ENABLED !== 'true')
+      throw new ServiceUnavailableException(
+        'Trường tiếng Anh chưa được bật trên máy chủ',
+      );
+    const result = titleEn
+      ? await db.query(
+          'INSERT INTO tasks(title,titleEn,assigneeId,createdById,dueDate,priority,isRecurring,status,progress,createdAt) VALUES(?,?,?,?,?,?,?,?,?,NOW())',
+          [
+            title,
+            titleEn,
+            user.id,
+            actor.id,
+            due,
+            dto.priority ?? 'medium',
+            !!dto.isRecurring,
+            'todo',
+            0,
+          ],
+        )
+      : await db.query(
+          'INSERT INTO tasks(title,assigneeId,createdById,dueDate,priority,isRecurring,status,progress,createdAt) VALUES(?,?,?,?,?,?,?, ?,NOW())',
+          [
+            title,
+            user.id,
+            actor.id,
+            due,
+            dto.priority ?? 'medium',
+            !!dto.isRecurring,
+            'todo',
+            0,
+          ],
+        );
     const id = Number(result.insertId);
     const checklist = Array.isArray(dto.checklist) ? dto.checklist : [];
+    const checklistEn = Array.isArray(dto.checklistEn)
+      ? dto.checklistEn
+      : [];
     if (checklist.length > 100)
       throw new BadRequestException('Tối đa 100 mục checklist');
+    if (checklistEn.length && checklistEn.length !== checklist.length)
+      throw new BadRequestException(
+        'Danh sách tiếng Anh checklist phải khớp thứ tự các mục tiếng Việt',
+      );
     for (let i = 0; i < checklist.length; i++) {
       const item = String(checklist[i]).trim();
+      const itemEn = String(checklistEn[i] ?? '').trim();
       if (!item || item.length > 255)
         throw new BadRequestException('Mục checklist không hợp lệ');
+      if (itemEn.length > 255)
+        throw new BadRequestException('Mục checklist tiếng Anh không hợp lệ');
+      if (itemEn && process.env.BILINGUAL_CONTENT_ENABLED !== 'true')
+        throw new ServiceUnavailableException(
+          'Trường tiếng Anh chưa được bật trên máy chủ',
+        );
       assertOperationalText(item);
-      await db.query(
-        'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
-        [id, item, i],
-      );
+      assertOperationalText(itemEn);
+      if (itemEn) {
+        await db.query(
+          'INSERT INTO task_checklist_items(taskId,title,titleEn,completed,sortOrder,createdAt) VALUES(?,?,?,false,?,NOW())',
+          [id, item, itemEn, i],
+        );
+      } else {
+        await db.query(
+          'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
+          [id, item, i],
+        );
+      }
     }
     await this.metadata(db, id);
     if (this.enabled() && dto.reviewerId)
@@ -489,6 +534,7 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
       const changed: any = {};
       for (const key of [
         'title',
+        'titleEn',
         'assigneeId',
         'dueDate',
         'priority',
@@ -519,6 +565,24 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
         changed.title = String(changed.title).trim();
         if (!changed.title || changed.title.length > 255)
           throw new BadRequestException('Tiêu đề không hợp lệ');
+      }
+      if (changed.titleEn !== undefined) {
+        changed.titleEn = String(changed.titleEn ?? '').trim() || null;
+        if (changed.titleEn && changed.titleEn.length > 255)
+          throw new BadRequestException('Tiêu đề tiếng Anh không hợp lệ');
+        assertOperationalText(changed.titleEn ?? '');
+        if (
+          changed.titleEn &&
+          process.env.BILINGUAL_CONTENT_ENABLED !== 'true'
+        )
+          throw new ServiceUnavailableException(
+            'Trường tiếng Anh chưa được bật trên máy chủ',
+          );
+        if (
+          !changed.titleEn &&
+          process.env.BILINGUAL_CONTENT_ENABLED !== 'true'
+        )
+          delete changed.titleEn;
       }
       if (changed.dueDate !== undefined)
         changed.dueDate = validDay(changed.dueDate);
@@ -567,19 +631,39 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
         await assertNotReturned(db, id);
       if (next.status === 'done' || next.progress === 100 || changed.assigneeId)
         await closeTimers(db, id);
-      await db.query(
-        'UPDATE tasks SET title=?,assigneeId=?,dueDate=?,priority=?,isRecurring=?,status=?,progress=? WHERE id=?',
-        [
-          next.title,
-          next.assigneeId,
-          scalarDay(next.dueDate) ?? null,
-          next.priority,
-          !!next.isRecurring,
-          next.status,
-          next.progress,
-          id,
-        ],
-      );
+      if (
+        changed.titleEn !== undefined &&
+        process.env.BILINGUAL_CONTENT_ENABLED === 'true'
+      ) {
+        await db.query(
+          'UPDATE tasks SET title=?,titleEn=?,assigneeId=?,dueDate=?,priority=?,isRecurring=?,status=?,progress=? WHERE id=?',
+          [
+            next.title,
+            changed.titleEn,
+            next.assigneeId,
+            scalarDay(next.dueDate) ?? null,
+            next.priority,
+            !!next.isRecurring,
+            next.status,
+            next.progress,
+            id,
+          ],
+        );
+      } else {
+        await db.query(
+          'UPDATE tasks SET title=?,assigneeId=?,dueDate=?,priority=?,isRecurring=?,status=?,progress=? WHERE id=?',
+          [
+            next.title,
+            next.assigneeId,
+            scalarDay(next.dueDate) ?? null,
+            next.priority,
+            !!next.isRecurring,
+            next.status,
+            next.progress,
+            id,
+          ],
+        );
+      }
       if (this.enabled())
         await db.query(
           'UPDATE task_operations SET completedAt=? WHERE taskId=?',
@@ -637,6 +721,23 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
             itemId,
           ]);
         }
+        if (dto.titleEn !== undefined) {
+          const titleEn = String(dto.titleEn ?? '').trim();
+          if (titleEn.length > 255)
+            throw new BadRequestException(
+              'Mục checklist tiếng Anh không hợp lệ',
+            );
+          assertOperationalText(titleEn);
+          if (titleEn && process.env.BILINGUAL_CONTENT_ENABLED !== 'true')
+            throw new ServiceUnavailableException(
+              'Trường tiếng Anh chưa được bật trên máy chủ',
+            );
+          if (process.env.BILINGUAL_CONTENT_ENABLED === 'true')
+            await db.query(
+              'UPDATE task_checklist_items SET titleEn=? WHERE id=?',
+              [titleEn || null, itemId],
+            );
+        }
         await applyFieldValue(db, rows[0], dto, actor.id, actor.role);
         if (dto.completed !== undefined)
           await db.query(
@@ -648,16 +749,35 @@ export class WorkService implements OnModuleInit, OnModuleDestroy {
         if (!title || title.length > 255)
           throw new BadRequestException('Mục checklist không hợp lệ');
         assertOperationalText(title);
+        const titleEn = String(dto.titleEn ?? '').trim();
+        if (
+          titleEn.length > 255
+        )
+          throw new BadRequestException(
+            'Mục checklist tiếng Anh không hợp lệ',
+          );
+        if (titleEn && process.env.BILINGUAL_CONTENT_ENABLED !== 'true')
+          throw new ServiceUnavailableException(
+            'Trường tiếng Anh chưa được bật trên máy chủ',
+          );
+        assertOperationalText(titleEn);
         const rows = await db.query(
           'SELECT COALESCE(MAX(sortOrder),-1)+1 position,COUNT(*) total FROM task_checklist_items WHERE taskId=?',
           [taskId],
         );
         if (Number(rows[0].total) >= 100)
           throw new BadRequestException('Tối đa 100 mục');
-        await db.query(
-          'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
-          [taskId, title, rows[0].position],
-        );
+        if (titleEn) {
+          await db.query(
+            'INSERT INTO task_checklist_items(taskId,title,titleEn,completed,sortOrder,createdAt) VALUES(?,?,?,false,?,NOW())',
+            [taskId, title, titleEn, rows[0].position],
+          );
+        } else {
+          await db.query(
+            'INSERT INTO task_checklist_items(taskId,title,completed,sortOrder,createdAt) VALUES(?,?,false,?,NOW())',
+            [taskId, title, rows[0].position],
+          );
+        }
       }
       const count = await db.query(
         'SELECT COUNT(*) total,SUM(completed=true) completed FROM task_checklist_items WHERE taskId=?',

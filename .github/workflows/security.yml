@@ -17,7 +17,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - run: npm audit --omit=dev
+      - run: npm audit
+      - run: node --test test/dependency-security.spec.cjs
       - run: npm run build
       - run: npm test -- --runInBand
         env:

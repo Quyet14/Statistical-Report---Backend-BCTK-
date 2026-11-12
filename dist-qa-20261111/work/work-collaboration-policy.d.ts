@@ -1,0 +1,11 @@
+import { DataSource, EntityManager } from 'typeorm';
+type Db = DataSource | EntityManager;
+export declare const collaborationEnabled: () => boolean;
+export declare function isContributor(db: Db, taskId: number, userId: number): Promise<boolean>;
+export declare function assertIndependentReviewer(db: Db, taskId: number, userId?: number): Promise<void>;
+export declare function workflowNotice(db: Db, taskId: number, userId: number, type: 'approval' | 'handoff', title: string, message: string, href: string, eventKey?: string): Promise<void>;
+export declare function prepareSubmission(db: Db, taskId: number): Promise<void>;
+export declare function advanceApproval(db: Db, task: any, actorId: number, action: string, reason?: string): Promise<boolean>;
+export declare function assertTypedFieldsComplete(db: Db, taskId: number): Promise<void>;
+export declare function applyFieldValue(db: Db, item: any, dto: any, actorId: number, actorRole?: string): Promise<void>;
+export {};

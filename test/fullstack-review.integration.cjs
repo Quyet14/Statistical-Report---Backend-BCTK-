@@ -464,6 +464,8 @@ const { WorkService } = require(build + '/work/work.service.js'),
         .set('Authorization', tokenFor(2))
         .expect(200);
       assert.equal(historyResponse.body.length, 1);
+      // concurrencySmoke uses synthetic users only, inside this disposable schema.
+      await require('./kpi-concurrency.integration.cjs')({ app, connection, request, tokenFor });
     } finally {
       await app.close();
     }

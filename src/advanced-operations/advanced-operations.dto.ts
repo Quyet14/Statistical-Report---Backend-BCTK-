@@ -40,8 +40,18 @@ export class SaveAdvancedRecordDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(200)
+  titleEn?: string;
+
+  @IsOptional()
+  @IsString()
   @MaxLength(4000)
   description?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  descriptionEn?: string;
 
   @IsObject()
   payload: Record<string, unknown>;
