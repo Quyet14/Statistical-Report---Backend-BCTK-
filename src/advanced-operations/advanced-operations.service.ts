@@ -519,6 +519,18 @@ export class AdvancedOperationsService
     return {
       enabled,
       kinds: [...ADVANCED_KINDS],
+      hisReporting: {
+        configured:
+          process.env.HIS_REPORT_ENABLED === 'true' &&
+          process.env.HIS_REPORT_DRIVER === 'mssql' &&
+          ['HOST', 'DATABASE', 'USERNAME', 'PASSWORD'].every(
+            (key) => Boolean(process.env['HIS_REPORT_' + key]?.trim()),
+          ) &&
+          Number.isInteger(Number(process.env.HIS_REPORT_PORT || 1433)) &&
+          Number(process.env.HIS_REPORT_PORT || 1433) > 0 &&
+          Number(process.env.HIS_REPORT_PORT || 1433) <= 65535,
+        readOnly: true,
+      },
       integrations: {
         his: false,
         sso: false,

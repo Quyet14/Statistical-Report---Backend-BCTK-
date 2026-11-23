@@ -463,3 +463,31 @@ describe('Advanced operations payloads and automation', () => {
     expect(alerts.map((values) => values[1])).toEqual([7, 3]);
   });
 });
+
+
+describe('HIS reporting capability', () => {
+  it('reports complete read-only configuration without enabling workflow integration or exposing secrets', () => {
+    const names = ['ENABLED', 'DRIVER', 'HOST', 'DATABASE', 'USERNAME', 'PASSWORD', 'PORT'];
+    const previous = names.map(name => [name, process.env['HIS_REPORT_' + name]]);
+    const service = new AdvancedOperationsService({} as DataSource);
+    try {
+      Object.assign(process.env, {HIS_REPORT_ENABLED:'true',HIS_REPORT_DRIVER:'mssql',HIS_REPORT_HOST:'fixture-host',HIS_REPORT_DATABASE:'fixture-db',HIS_REPORT_USERNAME:'fixture-user',HIS_REPORT_PASSWORD:'fixture-secret',HIS_REPORT_PORT:'1433'});
+      expect(service.capabilities().hisReporting).toEqual({configured:true,readOnly:true});
+      expect(service.capabilities().integrations.his).toBe(false);
+      expect(JSON.stringify(service.capabilities())).not.toContain('fixture-');
+      delete process.env.HIS_REPORT_PASSWORD;
+      expect(service.capabilities().hisReporting.configured).toBe(false);
+      process.env.HIS_REPORT_PASSWORD='fixture-secret';
+      process.env.HIS_REPORT_ENABLED='false';
+      expect(service.capabilities().hisReporting.configured).toBe(false);
+      process.env.HIS_REPORT_ENABLED='true';
+      process.env.HIS_REPORT_PORT='99999';
+      expect(service.capabilities().hisReporting.configured).toBe(false);
+    } finally {
+      for (const [name,value] of previous) {
+        if (value === undefined) delete process.env['HIS_REPORT_' + name];
+        else process.env['HIS_REPORT_' + name]=value;
+      }
+    }
+  });
+});
