@@ -1,4 +1,4 @@
-import { reportRange, aggregateClsReport, aggregateHospitalReport, operationalMetrics } from './hospital-reporting';
+import { reportRange, aggregateClsReport, aggregateHospitalReport, aggregatePharmacyReport, operationalMetrics } from './hospital-reporting';
 import { HospitalReportsController } from './hospital-reports.controller';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
 describe('hospital reporting', () => {
@@ -36,6 +36,19 @@ describe('hospital reporting', () => {
     expect(report.trend).toHaveLength(3);
     expect(report.departments[1].currentInpatients).toBe(8);
     expect(JSON.stringify(report)).not.toContain('BenhNhan');
+  });
+  it('aggregates pharmacy prescriptions, dispensed documents, waiting documents, and trends', () => {
+    const range = reportRange('day', '2026-11-19');
+    const result = aggregatePharmacyReport(
+      [{ name: 'Toa BHYT', prescriptions: '12', dispensed: '8' }],
+      [
+        { day: '2026-11-19', prescriptions: '12', dispensed: '8' },
+        { day: '2026-11-19', prescriptions: '0', dispensed: '2' },
+      ],
+      range,
+      '2026-11-19T10:00:00',
+    );
+    expect(result).toMatchObject({ prescriptions: 12, dispensed: 8, waiting: 4, trend: [{ day: '2026-11-19', prescriptions: 12, dispensed: 10 }] });
   });
   it('aggregates CLS orders, performed services, waiting results, trends, and service groups', () => {
     const range = reportRange('month', '2026-11-19');

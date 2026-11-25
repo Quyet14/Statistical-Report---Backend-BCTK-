@@ -1,12 +1,13 @@
 import { FPT_DASHBOARD_SQL, fptDashboardSummary } from './fpt-dashboard';
 import { createHash } from 'node:crypto';
-import { BadRequestException, Injectable, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as sql from 'mssql';
-import { aggregateHospitalReport, aggregateClsReport, operationalMetrics, reportRange, HOSPITAL_REPORT_SQL, HOSPITAL_OPERATIONAL_SQL, HOSPITAL_CLS_SQL, type AggregateRow, type ClsAggregateRow, type BedSnapshot, type CashRow } from './hospital-reporting';
+import { aggregateHospitalReport, aggregateClsReport, aggregatePharmacyReport, operationalMetrics, reportRange, HOSPITAL_REPORT_SQL, HOSPITAL_OPERATIONAL_SQL, HOSPITAL_HISTORICAL_OPERATIONAL_SQL, HOSPITAL_CLS_SQL, HOSPITAL_HISTORICAL_CLS_SQL, HOSPITAL_PHARMACY_SQL, type AggregateRow, type ClsAggregateRow, type PharmacyAggregateRow, type BedSnapshot, type CashRow } from './hospital-reporting';
 
 @Injectable()
 export class HospitalReportsService implements OnModuleDestroy {
+  private readonly logger = new Logger(HospitalReportsService.name);
   private listeners = 0;
   private failures = new Map<string, { until: number; error: unknown }>();
   private pool: sql.ConnectionPool | null = null;
@@ -16,7 +17,9 @@ export class HospitalReportsService implements OnModuleDestroy {
   constructor(private readonly config: ConfigService) {}
 
   private connection() {
+    if (this.pool?.connected) return Promise.resolve(this.pool);
     if (this.connecting) return this.connecting;
+    this.pool = null;
     for (const key of ['HOST', 'DATABASE', 'USERNAME', 'PASSWORD']) if (!this.config.get<string>(`HIS_REPORT_${key}`)) throw new ServiceUnavailableException({ code: 'HIS_NOT_CONFIGURED', message: 'Chưa đủ cấu hình kết nối SQL báo cáo tại backend' });
     const port = Number(this.config.get('HIS_REPORT_PORT') || 1433);
     if (!Number.isInteger(port) || port < 1 || port > 65535 || this.config.get('HIS_REPORT_DRIVER') !== 'mssql') throw new ServiceUnavailableException('Cấu hình SQL báo cáo không hợp lệ');
@@ -30,10 +33,30 @@ export class HospitalReportsService implements OnModuleDestroy {
       pool: { min: 0, max: bounded('HIS_REPORT_POOL_MAX', 2, 3), idleTimeoutMillis: 30000 },
       options: { encrypt: true, trustServerCertificate: this.config.get('HIS_REPORT_TRUST_SERVER_CERTIFICATE') === 'true', appName: 'CareOps-ReadOnly-HospitalReports' },
     });
-    pool.on('error', () => { this.connecting = null; this.pool = null; void pool.close().catch(() => undefined); });
+    pool.on('error', () => {
+      if (this.pool !== pool) return;
+      this.pool = null;
+      this.connecting = null;
+      void pool.close().catch(() => undefined);
+    });
     this.pool = pool;
-    this.connecting = pool.connect().catch(error => { this.connecting = null; this.pool = null; void pool.close().catch(() => undefined); throw error; });
-    return this.connecting;
+    let connecting: Promise<sql.ConnectionPool>;
+    connecting = pool.connect().then(() => pool).catch(error => {
+      if (this.pool === pool) this.pool = null;
+      void pool.close().catch(() => undefined);
+      throw error;
+    }).finally(() => {
+      if (this.connecting === connecting) this.connecting = null;
+    });
+    this.connecting = connecting;
+    return connecting;
+  }
+
+  private invalidateConnection(pool: sql.ConnectionPool) {
+    if (this.pool !== pool) return;
+    this.pool = null;
+    this.connecting = null;
+    void pool.close().catch(() => undefined);
   }
 
   async overview(period = 'month', date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()), live = false) {
@@ -44,9 +67,9 @@ export class HospitalReportsService implements OnModuleDestroy {
     const sourceKey = this.config.get('HIS_REPORT_FPT_ENABLED') === 'true' && period === 'day' && date === today ? 'fpt' : 'his';
     const key = `${period}:${range.start.toISOString().slice(0, 10)}:${sourceKey}`;
     const cached = this.cache.get(key);
-    if (cached && cached.expires > Date.now()) {
+    if (cached && cached.expires + 300000 > Date.now()) {
       // Refresh in the background while the existing snapshot is still valid.
-      // Never serve an expired snapshot or run duplicate source queries.
+      // A bounded previous snapshot stays visible while a replacement is pending.
       if (cached.expires - Date.now() <= (live ? 59000 : 55000) && (!cached.nextRefresh || cached.nextRefresh <= Date.now()) && !this.pending.has(key) && this.pending.size < 3) {
         cached.nextRefresh = Date.now() + 1000;
         void this.refresh(key, range, period).catch(() => { cached.nextRefresh = Date.now() + 5000; });
@@ -101,7 +124,7 @@ export class HospitalReportsService implements OnModuleDestroy {
   private refresh(key: string, range: ReturnType<typeof reportRange>, period: string) {
     const started = Date.now();
     const task = this.load(range, period).then(data => {
-      if (this.cache.size >= 8) this.cache.delete(this.cache.keys().next().value!);
+      if (!this.cache.has(key) && this.cache.size >= 8) this.cache.delete(this.cache.keys().next().value!);
       const revision = createHash('sha256').update(JSON.stringify(data, (key, value) => ['asOf', 'generatedAt', 'cacheSeconds'].includes(key) ? undefined : value)).digest('hex');
       const snapshot = { ...data, revision };
       const duration = Date.now() - started;
@@ -118,23 +141,56 @@ export class HospitalReportsService implements OnModuleDestroy {
   }
 
   private async load(range: ReturnType<typeof reportRange>, period: string) {
+    let reportPool: sql.ConnectionPool | null = null;
     try {
       const reportDate = range.start.toISOString().slice(0, 10);
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
       // Dashboard_Core holds the live dashboard only, never historical periods.
       const useFpt = this.config.get('HIS_REPORT_FPT_ENABLED') === 'true' && period === 'day' && reportDate === today;
-      const pool = await this.connection();
-      const result = await pool.request().input('StartDate', sql.DateTime2, range.start).input('EndDate', sql.DateTime2, range.end).query(HOSPITAL_REPORT_SQL + HOSPITAL_OPERATIONAL_SQL + HOSPITAL_CLS_SQL + (useFpt ? FPT_DASHBOARD_SQL : ''));
-      const sets = result.recordsets as sql.IRecordSet<AggregateRow>[];
-      if (!Array.isArray(sets) || sets.length !== (useFpt ? 9 : 8) || sets.some(rows => rows.length > 50000) || sets[5].length !== 1 || sets[7].length > 50000) throw new Error('Unexpected aggregate shape');
-      const fptSummary = useFpt ? fptDashboardSummary(sets[8] as unknown as { name: string; value: string }[], reportDate) : undefined;
+      const pool = reportPool = await this.connection();
+      // Historical ranges scan more rows; allow bounded parallel plans while keeping live daily reads serial.
+      const maxDop = period === 'day' ? 1 : 2;
+      const reportSql = HOSPITAL_REPORT_SQL + HOSPITAL_OPERATIONAL_SQL + HOSPITAL_CLS_SQL + HOSPITAL_PHARMACY_SQL;
+      let sets: sql.IRecordSet<AggregateRow>[];
+      if (period === 'day') {
+        const query = reportSql + (useFpt ? FPT_DASHBOARD_SQL : '');
+        const result = await pool.request().input('StartDate', sql.DateTime2, range.start).input('EndDate', sql.DateTime2, range.end).query(query);
+        sets = result.recordsets as sql.IRecordSet<AggregateRow>[];
+      } else {
+        // One server clock and bounded pool concurrency for all sections of this snapshot.
+        const clock = await pool.request().input('EndDate', sql.DateTime2, range.end).query('SELECT CONVERT(varchar(23),CASE WHEN @EndDate>SYSDATETIME() THEN SYSDATETIME() ELSE @EndDate END,126) AS snapshot;');
+        const timestamp = String(clock.recordset[0]?.snapshot);
+        if (!/^\d{4}-\d{2}-\d{2}T/.test(timestamp)) throw new Error('Invalid source clock');
+        const snapshot = new Date(timestamp + 'Z');
+        if (!Number.isFinite(snapshot.getTime())) throw new Error('Invalid source clock');
+        const declaration = 'SET LOCK_TIMEOUT 2000; DECLARE @AsOf datetime2=@Snapshot;\n';
+        const clinical = HOSPITAL_REPORT_SQL.replace(/DECLARE @AsOf datetime2 = [^;]+;/, 'DECLARE @AsOf datetime2=@Snapshot;');
+        const batches = [clinical, declaration + HOSPITAL_HISTORICAL_OPERATIONAL_SQL, declaration + HOSPITAL_HISTORICAL_CLS_SQL, declaration + HOSPITAL_PHARMACY_SQL];
+        const completed = await Promise.allSettled(batches.map(query => pool.request()
+          .input('StartDate', sql.DateTime2, range.start).input('EndDate', sql.DateTime2, range.end)
+          .input('Snapshot', sql.DateTime2, snapshot)
+          .query(query.replace(/OPTION\(MAXDOP 1\)/g, 'OPTION(MAXDOP ' + maxDop + ')'))));
+        const failed = completed.find(result => result.status === 'rejected');
+        if (failed?.status === 'rejected') throw failed.reason;
+        sets = completed.flatMap(result => result.status === 'fulfilled' ? result.value.recordsets as sql.IRecordSet<AggregateRow>[] : []);
+      }
+      if (!Array.isArray(sets) || sets.length !== (useFpt ? 11 : 10) || sets.some(rows => rows.length > 50000) || sets[5].length !== 1 || sets[7].length > 50000) throw new Error('Unexpected aggregate shape');
+      const fptSummary = useFpt ? fptDashboardSummary(sets[10] as unknown as { name: string; value: string }[], reportDate) : undefined;
       const asOf = String((sets[4][0] as unknown as { asOf: string }).asOf);
       if (!/^\d{4}-\d{2}-\d{2}T/.test(asOf)) throw new Error('Invalid source snapshot');
       const report = aggregateHospitalReport(sets, range, asOf);
       const operations = operationalMetrics(sets[5][0] as unknown as BedSnapshot, sets[6] as unknown as CashRow[]);
       const cls = aggregateClsReport(sets[7] as unknown as ClsAggregateRow[], range, asOf);
+      const pharmacy = aggregatePharmacyReport(sets[8] as unknown as PharmacyAggregateRow[], sets[9] as unknown as PharmacyAggregateRow[], range, asOf);
       report.metrics.bedOccupancy = operations.bedOccupancy;
       report.metrics.revenue = operations.revenue;
+      if (fptSummary) {
+        if (fptSummary.emergency > fptSummary.visits) throw new Error('Invalid FPT visit breakdown');
+        report.breakdown = {
+          routine: fptSummary.visits - fptSummary.emergency,
+          emergency: fptSummary.emergency,
+        };
+      }
       for (const row of report.departments) row.revenue = operations.revenue == null ? null : 0;
       for (const row of operations.departments) {
         let department = report.departments.find(d => d.id === row.id);
@@ -142,11 +198,17 @@ export class HospitalReportsService implements OnModuleDestroy {
         department.revenue = operations.revenue == null ? null : row.revenue;
       }
       return { status: 'connected', period, start: range.start.toISOString().slice(0, 10), endExclusive: range.end.toISOString().slice(0, 10), asOf, generatedAt: new Date().toISOString(), cacheSeconds: 60,
-        ...report, ...(fptSummary ? { fptSummary } : {}), bedSnapshot: operations.bedSnapshot, cash: operations.cash, cls,
+        ...report, ...(fptSummary ? { fptSummary } : {}), bedSnapshot: operations.bedSnapshot, cash: operations.cash, cls, pharmacy,
         unavailable: { ...(operations.bedOccupancy == null ? { bedOccupancy: 'Không có giường hoạt động hoặc trạng thái giường chưa đầy đủ' } : {}), ...(operations.revenue == null ? { revenue: 'Có chứng từ thiếu dữ liệu tiền, ngày hoàn hoặc dùng ngoại tệ chưa quy đổi' } : {}) },
       };
     } catch (error) {
       if (error instanceof ServiceUnavailableException) throw error;
+      const diagnostic = error instanceof Error ? error as Error & { code?: string; number?: number; state?: number; lineNumber?: number } : null;
+      if (diagnostic?.code === 'ECONNCLOSED' && reportPool) this.invalidateConnection(reportPool);
+      const details = diagnostic
+        ? [diagnostic.name, diagnostic.code && `code=${diagnostic.code}`, diagnostic.number && `number=${diagnostic.number}`, diagnostic.state && `state=${diagnostic.state}`, diagnostic.lineNumber && `line=${diagnostic.lineNumber}`].filter(Boolean).join(' ')
+        : `type=${typeof error}`;
+      this.logger.error(`Hospital report ${period} query failed (${details})`);
       throw new ServiceUnavailableException({ code: 'HIS_QUERY_FAILED', message: 'Không lấy được số liệu SQL. Kiểm tra kết nối, quyền đọc hoặc thời gian truy vấn tại backend.' });
     }
   }
