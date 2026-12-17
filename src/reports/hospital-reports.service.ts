@@ -153,7 +153,7 @@ export class HospitalReportsService implements OnModuleDestroy {
       const reportSql = HOSPITAL_REPORT_SQL + HOSPITAL_OPERATIONAL_SQL + HOSPITAL_CLS_SQL + HOSPITAL_PHARMACY_SQL;
       let sets: sql.IRecordSet<AggregateRow>[];
       if (period === 'day') {
-        const query = reportSql + (useFpt ? FPT_DASHBOARD_SQL : '');
+        const query = reportSql.replace('SET LOCK_TIMEOUT 2000;', 'SET LOCK_TIMEOUT 5000;') + (useFpt ? FPT_DASHBOARD_SQL : '');
         const result = await pool.request().input('StartDate', sql.DateTime2, range.start).input('EndDate', sql.DateTime2, range.end).query(query);
         sets = result.recordsets as sql.IRecordSet<AggregateRow>[];
       } else {
